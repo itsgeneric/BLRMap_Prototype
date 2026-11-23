@@ -179,6 +179,19 @@ export default function NavigationApp() {
     },
   });
 
+  // The route starts/ends on the nearest road. If a pin was far from any road, say so (nothing is drawn to the pin).
+  const notifySnap = useCallback(
+    (res: RouteResponse | null | undefined) => {
+      const parts: string[] = [];
+      const start = res?.origin_snap?.distance_m ?? 0;
+      const end = res?.destination_snap?.distance_m ?? 0;
+      if (start > 75) parts.push(`Start is ${Math.round(start)} m from the nearest road`);
+      if (end > 75) parts.push(`Destination is ${Math.round(end)} m from the nearest road`);
+      if (parts.length > 0) addToast(`${parts.join('. ')}. The route begins/ends at the road.`, 'info', 6000);
+    },
+    [addToast]
+  );
+
   // Route Fetch Function (for initial + mode change loads)
   const loadRoute = useCallback(async () => {
     if (!origin || !destination) {
@@ -208,6 +221,7 @@ export default function NavigationApp() {
         const activeRes = both[chosenType] || both.shortest || both.dynamic;
         if (activeRes && activeRes.path && activeRes.path.length > 0) {
           setRouteData(activeRes);
+          notifySnap(activeRes);
         } else {
           setRouteData(null);
           addToast('Could not calculate fastest route comparison.', 'error');
@@ -216,6 +230,7 @@ export default function NavigationApp() {
         const res = await fetchRoute(mode, origin, destination, routeAbortControllerRef.current.signal);
         if (res.status === 'success' && res.path && res.path.length > 0) {
           setRouteData(res);
+          notifySnap(res);
           if (mode === 'shortest') {
             setShortestRouteData(res);
             setDynamicRouteData(null);
@@ -239,7 +254,7 @@ export default function NavigationApp() {
     } finally {
       setLoading(false);
     }
-  }, [origin, destination, mode, addToast]);
+  }, [origin, destination, mode, addToast, notifySnap]);
 
   /**
    * Reroute from an arbitrary GPS position to the destination.

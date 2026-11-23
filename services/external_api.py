@@ -360,4 +360,50 @@ async def snap_and_verify_route(route_nodes: list, graph, threshold_m: float = S
         print(f"[SnapToRoads] Flagged {len(flagged_edges)} non-existent/private edges (> {threshold_m}m deviation). Total blacklisted: {edge_blacklist.count()}")
 
     return flagged_edges
+
+
+async def fetch_reference_route(client: httpx.AsyncClient, from_lat, from_lng, to_lat, to_lng):
+    """
+    Google's two-wheeler route WITHOUT traffic, used ONLY by the road-quality tools (routing/graph_qa.py) to ask
+    "can our graph follow this route?". The result is held in memory for the request and never stored.
+    Returns {path, distance_m, duration_s, static_duration_s} or None.
+    """
+    if not ROUTES_KEY:
+        return None
+    body = {
+        "origin": {"location": {"latLng": {"latitude": from_lat, "longitude": from_lng}}},
+        "destination": {"location": {"latLng": {"latitude": to_lat, "longitude": to_lng}}},
+        "travelMode": "TWO_WHEELER",
+        "routingPreference": "TRAFFIC_UNAWARE",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": ROUTES_KEY,
+        "X-Goog-FieldMask": "routes.distanceMeters,routes.duration,routes.staticDuration,routes.polyline.encodedPolyline",
+    }
+    try:
+        res = await client.post(ROUTES_API_URL, json=body, headers=headers, timeout=15.0)
+        if res.status_code != 200:
+            print(f"[QA] Routes API HTTP {res.status_code}: {res.text[:200]}")
+            return None
+        routes = res.json().get("routes") or []
+        if not routes:
+            return None
+        route = routes[0]
+        encoded = route.get("polyline", {}).get("encodedPolyline", "")
+        if not encoded:
+            return None
+
+        def seconds(value):
+            return float(str(value).rstrip("s")) if value else None
+
+        return {
+            "path": decode_polyline(encoded),
+            "distance_m": float(route.get("distanceMeters", 0)),
+            "duration_s": seconds(route.get("duration")),
+            "static_duration_s": seconds(route.get("staticDuration")),
+        }
+    except Exception as exc:
+        print(f"[QA] Routes API request failed: {type(exc).__name__} - {exc}")
+        return None
 

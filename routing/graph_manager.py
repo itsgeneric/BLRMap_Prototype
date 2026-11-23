@@ -5,7 +5,8 @@ import osmnx as ox
 import networkx as nx
 from core.config import (
     BASE_DIR, GRAPH_FILE_PATH, GRAPH_PKL_PATH, SURFACE_QUALITY_FILE,
-    INNER_ROAD_TYPES, MAIN_ROAD_TYPES
+    INNER_ROAD_TYPES, MAIN_ROAD_TYPES,
+    RESTRICTED_ACCESS_VALUES, GRAPH_CLEANUP_VERSION,
 )
 from routing.algorithms import haversine_m
 
@@ -42,8 +43,15 @@ class GraphManager:
             with open(pkl_path, 'rb') as f:
                 data = pickle.load(f)
 
+            compiled = isinstance(data, dict) and 'major_nodes' in data and 'G_inner' in data
+            # A compiled PKL holds the graph AFTER cleanup, so it cannot be re-cleaned with new rules: rebuild from GraphML.
+            stale = compiled and data.get('cleanup_version') != GRAPH_CLEANUP_VERSION and os.path.exists(GRAPH_FILE_PATH)
+            if stale:
+                print("Road-cleanup rules changed since this PKL was built: rebuilding from the GraphML source "
+                      "(about a minute, once)...")
+
             # Fast binary path: If PKL already contains pre-compiled, strongly-connected graph with indexes
-            if isinstance(data, dict) and 'major_nodes' in data and 'G_inner' in data:
+            if compiled and not stale:
                 self.G = data['G']
                 self.G_inner = data.get('G_inner')
                 self.major_nodes = data.get('major_nodes', set())
@@ -55,8 +63,12 @@ class GraphManager:
                 edge_blacklist.load()
                 return
 
-            self.G = data['G'] if isinstance(data, dict) else data
-            print(f"PKL loaded: {len(self.G.nodes):,} nodes, {len(self.G.edges):,} edges (raw)")
+            if stale:
+                self.G = ox.load_graphml(GRAPH_FILE_PATH)
+                print(f"GraphML loaded: {len(self.G.nodes):,} nodes, {len(self.G.edges):,} edges (raw)")
+            else:
+                self.G = data['G'] if isinstance(data, dict) else data
+                print(f"PKL loaded: {len(self.G.nodes):,} nodes, {len(self.G.edges):,} edges (raw)")
         else:
             print(f"Loading full road network directly from GraphML file: {GRAPH_FILE_PATH}...")
             self.G = ox.load_graphml(GRAPH_FILE_PATH)
@@ -75,9 +87,7 @@ class GraphManager:
             'steps', 'cycleway', 'corridor', 'bridleway', 'proposed',
             'construction', 'abandoned', 'platform', 'raceway', 'escape'
         }
-        RESTRICTED_ACCESS = {
-            'private', 'no', 'customers', 'delivery', 'permissive', 'destination'
-        }
+        RESTRICTED_ACCESS = RESTRICTED_ACCESS_VALUES      # core/config.py ('permissive' roads are public: kept)
         RESTRICTED_SERVICE = {
             'parking_aisle', 'driveway', 'emergency_access', 'alley',
             'parking', 'drive-through', 'ground'
@@ -163,7 +173,8 @@ class GraphManager:
                     'major_nodes': self.major_nodes,
                     'bounds': self.bounds,
                     'center': self.center,
-                    'version': 2
+                    'version': 2,
+                    'cleanup_version': GRAPH_CLEANUP_VERSION,
                 }, f, protocol=pickle.HIGHEST_PROTOCOL)
             print("Optimized binary PKL saved successfully.")
         except Exception as exc:

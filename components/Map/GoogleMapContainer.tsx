@@ -10,7 +10,6 @@ import {
 } from '@vis.gl/react-google-maps';
 import { Loader2 } from 'lucide-react';
 import { LatLng as LatLngType, Point, GPSPosition, RouteMode, RoadIncident } from '@/lib/types';
-import { haversineMeters } from '@/lib/geo';
 import { darkMapStyle, lightMapStyle } from './googleMapStyles';
 
 export interface MapContainerProps {
@@ -394,48 +393,20 @@ function GoogleMapInner({
     }
   }, [map, activeThemeStyle]);
 
-  // Connect Origin → Backend Route Road Coordinates → Destination Pin seamlessly
-  const fullConnectedPath = useMemo(() => {
-    if (!routePath || routePath.length === 0) return [];
-    const pts: LatLngType[] = [...routePath];
-    if (origin) {
-      const first = pts[0];
-      const distFromOrigin = haversineMeters(origin.lat, origin.lng, first[0], first[1]);
-      if (distFromOrigin > 1) pts.unshift([origin.lat, origin.lng]);
-    }
-    if (destination) {
-      const last = pts[pts.length - 1];
-      const distToDest = haversineMeters(destination.lat, destination.lng, last[0], last[1]);
-      if (distToDest > 1) pts.push([destination.lat, destination.lng]);
-    }
-    return pts;
-  }, [routePath, origin, destination]);
+  // The route is drawn exactly as the backend returns it. It starts and ends ON a road (the backend snaps each pin to
+  // the nearest road), so NO straight connector is drawn between a pin and the road: lines exist only where roads do.
+  const fullConnectedPath = useMemo<LatLngType[]>(
+    () => (routePath && routePath.length > 0 ? [...routePath] : []),
+    [routePath]
+  );
 
-  // Connect Alternate route seamlessly
-  const fullConnectedAlternatePath = useMemo(() => {
-    if (!alternateRoutePath || alternateRoutePath.length === 0) return [];
-    const pts: LatLngType[] = [...alternateRoutePath];
-    if (origin) {
-      const first = pts[0];
-      const distFromOrigin = haversineMeters(origin.lat, origin.lng, first[0], first[1]);
-      if (distFromOrigin > 1) pts.unshift([origin.lat, origin.lng]);
-    }
-    if (destination) {
-      const last = pts[pts.length - 1];
-      const distToDest = haversineMeters(destination.lat, destination.lng, last[0], last[1]);
-      if (distToDest > 1) pts.push([destination.lat, destination.lng]);
-    }
-    return pts;
-  }, [alternateRoutePath, origin, destination]);
+  const fullConnectedAlternatePath = useMemo<LatLngType[]>(
+    () => (alternateRoutePath && alternateRoutePath.length > 0 ? [...alternateRoutePath] : []),
+    [alternateRoutePath]
+  );
 
-  // How many extra points were prepended to fullConnectedPath before the raw route points
-  const pathPrefixOffset = useMemo(() => {
-    if (!routePath || routePath.length === 0 || !origin) return 0;
-    const first = routePath[0];
-    const dist = Math.abs(origin.lat - first[0]) + Math.abs(origin.lng - first[1]);
-    // If origin was prepended (dist > tiny epsilon in degrees), offset is 1
-    return dist > 0.00001 ? 1 : 0;
-  }, [routePath, origin]);
+  // Kept for the traveled/remaining split below: no points are prepended any more.
+  const pathPrefixOffset = 0;
 
   // Split route into Traveled vs Remaining for Google Maps progression
   // traveledIndex indexes into routeData.path, so we correct for the origin prefix

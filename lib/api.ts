@@ -1,9 +1,9 @@
-import { Point, RouteMode, RouteResponse, SearchResult, IncidentType, RoadIncident } from './types';
+import { Point, RouteMode, RouteResponse, SearchResult, IncidentType, RoadIncident, QaStatus, RoadCoverageResponse } from './types';
 
 // API Base URL: Toggle between local development and Azure deployment
 const getApiBase = () => {
-    // return 'http://127.0.0.1:8000';
-    return 'http://4.193.145.212:8000'
+    return 'http://127.0.0.1:8000';
+    // return 'http://4.193.145.212:8000'
 };
 
 
@@ -316,6 +316,52 @@ export async function verifyIncident(
   } catch (err) {
     console.error('Failed to verify incident:', err);
     return { status: 'error', message: 'Network error verifying incident' };
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// Road-quality tools (developer page /qa; backend must run with ENABLE_QA_TOOLS=true)
+// ---------------------------------------------------------------------------
+
+/** Returns null when the backend cannot be reached. */
+export async function fetchQaStatus(): Promise<QaStatus | null> {
+  try {
+    const res = await fetch(`${getApiBase()}/qa/status`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Asks the backend which stretches of Google's two-wheeler route our road graph can (not) follow. */
+export async function fetchRoadCoverage(
+  from: Point,
+  to: Point,
+  signal?: AbortSignal
+): Promise<RoadCoverageResponse> {
+  const params = new URLSearchParams({
+    from_lat: from.lat.toString(),
+    from_lng: from.lng.toString(),
+    to_lat: to.lat.toString(),
+    to_lng: to.lng.toString(),
+  });
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 60000);
+    const res = await fetch(`${getApiBase()}/qa/road-coverage?${params.toString()}`, {
+      signal: signal || controller.signal,
+    });
+    clearTimeout(timeoutId);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return { status: 'error', message: err.detail || `Backend returned status ${res.status}` };
+    }
+    return await res.json();
+  } catch (err: any) {
+    if (err?.name === 'AbortError') return { status: 'error', message: 'Request timed out or was cancelled.' };
+    return { status: 'error', message: 'Could not reach the backend.' };
   }
 }
 

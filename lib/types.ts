@@ -40,6 +40,15 @@ export interface RouteResponse {
   candidate_routes?: CandidateRoute[];
   maneuvers?: TurnManeuver[];
   waypoints_used?: number;
+  /** Where the route really starts / ends (on a road) and how far the pin was from it. */
+  origin_snap?: SnapInfo | null;
+  destination_snap?: SnapInfo | null;
+}
+
+export interface SnapInfo {
+  lat: number;
+  lng: number;
+  distance_m: number;
 }
 
 export interface GPSPosition {
@@ -133,6 +142,55 @@ export interface RoadIncident {
   status: 'active' | 'resolved' | 'expired';
   upvotes: number;
   downvotes: number;
+}
+
+// ---------------------------------------------------------------------------
+// Road-quality tools (/qa page, backend ENABLE_QA_TOOLS)
+// ---------------------------------------------------------------------------
+
+export interface QaStatus {
+  enabled: boolean;
+  index_ready: boolean;
+  index_building: boolean;
+  index_points: number;
+  error: string | null;
+}
+
+export type CoverageKind = 'covered' | 'missing' | 'wrong_direction';
+
+export interface CoverageSegment {
+  kind: CoverageKind;
+  length_m: number;
+  path: LatLng[];
+}
+
+export interface CoverageGap {
+  kind: 'missing' | 'wrong_direction';
+  length_m: number;
+  lat: number;
+  lng: number;
+}
+
+export interface RoadCoverageResponse {
+  status: 'success' | 'error';
+  message?: string;
+  google?: {
+    path: LatLng[];
+    distance_m: number;
+    duration_s: number | null;
+    static_duration_s: number | null;
+  };
+  coverage?: {
+    total_m: number;
+    covered_m: number;
+    missing_m: number;
+    wrong_direction_m: number;
+    covered_pct: number;
+    segments: CoverageSegment[];
+    gaps: CoverageGap[];
+    class_metres: Record<string, number>;
+  };
+  ours?: { path: LatLng[]; distance_km: number } | null;
 }
 
 

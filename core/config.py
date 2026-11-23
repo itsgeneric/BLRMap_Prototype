@@ -28,10 +28,53 @@ EDGE_BLACKLIST_FILE = os.getenv("EDGE_BLACKLIST_FILE", os.path.join(BASE_DIR, "e
 DECISIONS_DB = os.getenv("DECISIONS_DB", os.path.join(BASE_DIR, "route_decisions.db"))
 
 SNAP_DEVIATION_THRESHOLD_M = float(os.getenv("SNAP_DEVIATION_THRESHOLD_M", "65.0"))
+
+# The displayed route line is our own graph geometry (the road A* actually chose). Re-snapping it through the
+# Google Roads API is OFF by default: tests/diag_route_geometry.py showed that with sparse point sampling the
+# snapped line can jump onto a different road (up to ~150 m off, 6.6% longer on one route). Set
+# SNAP_FINAL_POLYLINE=true in .env to turn the old behaviour back on.
+SNAP_FINAL_POLYLINE = os.getenv("SNAP_FINAL_POLYLINE", "false").strip().lower() in ("1", "true", "yes", "on")
+
+# A pin is attached to the nearest road edge within this distance (metres). Farther than this there is no road to start
+# from or arrive at, and the request fails with a clear message instead of drawing a line through buildings.
+MAX_SNAP_DISTANCE_M = float(os.getenv("MAX_SNAP_DISTANCE_M", "500.0"))
+
+# Developer-only road-quality tools (the /qa/* endpoints and the /qa web page). OFF by default because they call the
+# Google Routes API on demand and build a ~100 MB spatial index at startup. Set ENABLE_QA_TOOLS=true in .env locally.
+ENABLE_QA_TOOLS = os.getenv("ENABLE_QA_TOOLS", "false").strip().lower() in ("1", "true", "yes", "on")
 BLACKLIST_PENALTY_MULTIPLIER = float(os.getenv("BLACKLIST_PENALTY_MULTIPLIER", "10000.0"))
 
-# Anti-Rat-Running: Penalty applied when turning from a major arterial road into a minor residential alley
-MAJOR_TO_MINOR_TRANSITION_PENALTY_M = float(os.getenv("MAJOR_TO_MINOR_TRANSITION_PENALTY_M", "45.0"))
+# Anti-Rat-Running: extra cost (metres) when a main-road node leads onto a minor residential alley.
+# OFF by default (0). It was added on 2026-11-15 to stop zig-zag "looping" routes, but together with flattened road
+# weights it pushed routes onto arterials and made them longer. Turn penalties (below) now handle zig-zagging properly.
+# Set MAJOR_TO_MINOR_TRANSITION_PENALTY_M=45 in .env to bring it back.
+MAJOR_TO_MINOR_TRANSITION_PENALTY_M = float(os.getenv("MAJOR_TO_MINOR_TRANSITION_PENALTY_M", "0.0"))
+
+# Turn penalties (metres of extra cost). The search tracks (previous node, current node) so a turn costs what it should:
+# this is what keeps routes from zig-zagging through grids of small roads. Applied to /route and /dynamic-route.
+TURN_PENALTY_SHARP_M = 25.0          # direction change of TURN_THRESHOLD_SHARP_DEG or more
+TURN_PENALTY_MODERATE_M = 8.0        # direction change of TURN_THRESHOLD_MODERATE_DEG or more
+TURN_THRESHOLD_SHARP_DEG = 60.0
+TURN_THRESHOLD_MODERATE_DEG = 30.0
+
+# Flyover exception: a bridge/flyover on a main road is cheaper than any ground road (it skips the junctions and signals).
+FLYOVER_MAIN_ROAD_MULTIPLIER = 0.8
+
+# Graph cleanup: which `access` tags mean "the public cannot drive here".
+# access=permissive means "open to the public, but the landowner may revoke it" -- Cubbon Park's inner roads, campus and
+# estate roads. It used to be treated as restricted, which deleted ~2,500 roads (205 km) citywide, including the park's
+# whole inner road network, and the connectivity filter then dropped the roads left stranded around them.
+# Set ALLOW_PERMISSIVE_ACCESS=false in .env to go back to removing them.
+ALLOW_PERMISSIVE_ACCESS = os.getenv("ALLOW_PERMISSIVE_ACCESS", "true").strip().lower() in ("1", "true", "yes", "on")
+RESTRICTED_ACCESS_VALUES = {'private', 'no', 'customers', 'delivery', 'destination'} | (
+    set() if ALLOW_PERMISSIVE_ACCESS else {'permissive'}
+)
+# A compiled graph PKL stores the graph AFTER cleanup. When this value differs from the one stored in the PKL, the PKL is
+# rebuilt from the GraphML source on the next start (about a minute, once). Bump it whenever the cleanup rules change.
+GRAPH_CLEANUP_VERSION = f"3:{'permissive-allowed' if ALLOW_PERMISSIVE_ACCESS else 'permissive-removed'}"
+
+# Post-process that collapses tiny box loops in a route. OFF by default: turn penalties prevent those loops at the source.
+COLLAPSE_MICRO_LOOPS = os.getenv("COLLAPSE_MICRO_LOOPS", "false").strip().lower() in ("1", "true", "yes", "on")
 
 MINOR_ALLEY_TYPES = {
     'residential', 'living_street', 'unclassified', 'service'
@@ -43,7 +86,7 @@ MAJOR_HIGHWAY_TYPES = {
 }
 
 INNER_ROAD_TYPES = {
-    'residential', 'living_street', 'unclassified',
+    'residential', 'living_street', 'unclassified', 'service',
     'tertiary', 'tertiary_link'
 }
 
@@ -54,25 +97,29 @@ MAIN_ROAD_TYPES = {
 
 INNER_ROAD_BIASED_TYPES = {
     'tertiary', 'tertiary_link', 'residential', 'living_street',
-    'unclassified', 'road'
+    'unclassified', 'service', 'road'
 }
 
+# Cost per metre by road class (multiplies length). This is the "was working well" impedance hierarchy from the paper:
+# congested arterials are expensive and inner roads are cheap, which is what makes two-wheeler routes shorter and
+# steers them away from main-road traffic. (Restored 2026-11-23; it had been flattened to primary 1.0 / residential 1.10,
+# which favoured arterials and lengthened routes.) Turn penalties and the flyover exception complete the model.
 TWO_WHEELER_ROAD_PENALTIES = {
-    'motorway': 3.5,
-    'motorway_link': 2.5,
-    'trunk': 1.8,
-    'trunk_link': 1.5,
-    'primary': 1.0,
-    'primary_link': 1.0,
-    'secondary': 1.02,
-    'secondary_link': 1.02,
-    'tertiary': 1.05,
-    'tertiary_link': 1.05,
-    'residential': 1.10,
-    'living_street': 1.15,
-    'unclassified': 1.10,
-    'service': 1.30,
-    'road': 1.10,
+    'motorway': 4.0,
+    'motorway_link': 3.0,
+    'trunk': 3.0,
+    'trunk_link': 2.5,
+    'primary': 2.2,
+    'primary_link': 2.0,
+    'secondary': 1.5,
+    'secondary_link': 1.4,
+    'tertiary': 1.15,
+    'tertiary_link': 1.1,
+    'residential': 1.0,
+    'living_street': 0.95,
+    'unclassified': 1.0,
+    'service': 0.9,
+    'road': 1.1,
 }
 
 FILTER_DISCOUNT_PER_JUNCTION = 0.985
