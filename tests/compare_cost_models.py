@@ -1,14 +1,16 @@
 """
-Compare the RESTORED routing model with the FLAT model the app used from 2026-11-15, on real Bengaluru trips.
+Compare the three Dynamic cost models on real Bengaluru trips (same graph, same road snapping, same turn-aware search):
 
-  restored : weights from core/config.py (motorway 4.0 ... primary 2.2 ... residential 1.0 ... service 0.9), turn-aware
-             search (turn penalties), flyover exception, alley penalty off.
-  flat     : the weights of commit c8e5584 (primary 1.0, residential 1.10, service 1.30 ...), node-based search with no
-             turn penalties, +45 m alley penalty. (Both models still share the flyover exception and the blacklist.)
+  time       NEW default. cost = length / fitted free-flow speed (core/config.py FREE_FLOW_SPEED_KMH).
+  hierarchy  the paper's impedance table (primary x2.2 ... residential x1.0), restored on 2026-11-23.
+  flat       the table the app used from 2026-11-15 (primary 1.0, residential 1.10), node search, +45 m alley penalty.
 
-Both use the same road-snapping and the same graph, so differences come from the cost model alone.
-Offline by default. Add --with-google to also print Google's no-traffic two-wheeler distance and time for context
-(one Routes API request per trip; you are asked to confirm).
+For each route it prints the distance and an ESTIMATED TRAVEL TIME computed the same way for every model
+(length / fitted speed per road class + 5 s per sharp turn), so the models are judged on the thing you care about --
+time -- and not on the numbers they optimise internally. Planning time (ms) is shown too: the time model has a weaker
+A* heuristic (motorways are fast), so tell me if it is too slow.
+
+Offline by default. --with-google adds Google's no-traffic time and distance for context (one Routes request per trip).
 
 Run from the repository root (needs Data Assets/bengaluru_graph.pkl; builds the road index, about a minute):
     python -m tests.compare_cost_models
@@ -21,10 +23,16 @@ from unittest import mock
 
 import httpx
 
-from core.config import MAIN_ROAD_TYPES, ROUTES_KEY
+from core.config import (
+    FREE_FLOW_SPEED_KMH,
+    ROUTES_KEY,
+    TWO_WHEELER_ROAD_PENALTIES_HIERARCHY,
+    TWO_WHEELER_ROAD_PENALTIES_TIME,
+)
 from routing.algorithms import build_two_wheeler_penalties, turn_angle_deg
 from routing.graph_manager import graph_manager
-from routing.graph_qa import RoadIndex
+from routing.graph_qa import RoadIndex, edge_class_group
+from routing.landmarks import Landmarks
 from routing.snapping import find_snaps, plan_route
 from services.external_api import fetch_reference_route
 from tests.bench_astar import PAIRS
@@ -40,28 +48,42 @@ FLAT_WEIGHTS = {
 TRIPS = list(PAIRS) + [
     ("Reported A -> B", (12.98376, 77.59697), (12.97039, 77.59527)),
     ("Reported B -> A", (12.97039, 77.59527), (12.98376, 77.59697)),
+    ("MG Road metro -> Vidhana Soudha", (12.9756, 77.6066), (12.9796, 77.5909)),
+    ("Vidhana Soudha -> MG Road metro", (12.9796, 77.5909), (12.9756, 77.6066)),
 ]
 
+SHARP_TURN_SECONDS = 5.0
 
-def stats(G, plan):
+
+def edge_of(G, u, v):
+    return min(G[u][v].values(), key=lambda d: float(d.get('length', 1.0)))
+
+
+def estimate_minutes(G, plan):
+    """Same yardstick for every model: free-flow time by road class plus a delay per sharp turn."""
     nodes = plan['nodes']
-    sharp = sum(1 for a, b, c in zip(nodes, nodes[1:], nodes[2:]) if turn_angle_deg(G, a, b, c) >= 60.0)
-    main_m = total_m = 0.0
+    seconds, sharp = 0.0, 0
     for u, v in zip(nodes, nodes[1:]):
-        edge = min(G[u][v].values(), key=lambda d: float(d.get('length', 1.0)))
-        hw = edge.get('highway')
-        hw = hw[0] if isinstance(hw, list) else hw
-        length = float(edge.get('length', 0.0))
-        total_m += length
-        if hw in MAIN_ROAD_TYPES:
-            main_m += length
-    return {'km': plan['distance_m'] / 1000.0, 'sharp': sharp, 'main_pct': 100.0 * main_m / total_m if total_m else 0.0}
+        e = edge_of(G, u, v)
+        speed = FREE_FLOW_SPEED_KMH.get(edge_class_group(e.get('highway')), 16.3) / 3.6
+        seconds += float(e.get('length', 0.0)) / speed
+    for a, b, c in zip(nodes, nodes[1:], nodes[2:]):
+        if turn_angle_deg(G, a, b, c) >= 60.0:
+            sharp += 1
+    return (seconds + sharp * SHARP_TURN_SECONDS) / 60.0, sharp
+
+
+LANDMARKS = None
 
 
 def run_model(G, name, origins, destinations):
     t0 = time.perf_counter()
-    if name == 'restored':
-        plan = plan_route(G, graph_manager, 'dynamic', origins, destinations, penalties=build_two_wheeler_penalties())
+    if name == 'time':
+        plan = plan_route(G, graph_manager, 'dynamic', origins, destinations,
+                          penalties=build_two_wheeler_penalties() | TWO_WHEELER_ROAD_PENALTIES_TIME, landmarks=LANDMARKS)
+    elif name == 'hierarchy':
+        plan = plan_route(G, graph_manager, 'dynamic', origins, destinations,
+                          penalties=build_two_wheeler_penalties() | TWO_WHEELER_ROAD_PENALTIES_HIERARCHY)
     else:
         with mock.patch('routing.algorithms.MAJOR_TO_MINOR_TRANSITION_PENALTY_M', 45.0):
             plan = plan_route(G, graph_manager, 'dynamic', origins, destinations,
@@ -97,45 +119,57 @@ def main():
     G = graph_manager.G
     print("Building road index (about a minute)...")
     index = RoadIndex.from_graph(G)
+    global LANDMARKS
+    print("Building search landmarks (about 20-60 s)...")
+    LANDMARKS = Landmarks.build(G, build_two_wheeler_penalties() | TWO_WHEELER_ROAD_PENALTIES_TIME)
+    print(f"Landmarks ready in {LANDMARKS.build_seconds:.0f}s")
 
-    header = (f"{'trip':<32}{'restored km':>12}{'flat km':>9}{'change':>8}{'sharp turns r/f':>17}"
-              f"{'main-road % r/f':>17}{'ms r/f':>12}{'google km':>11}")
+    models = ('time', 'hierarchy', 'flat')
+    cell = lambda m: f"{'km':>6}{'min':>6}{'sharp':>6}{'ms':>6}"
+    header = f"{'trip':<32}" + "".join(f"| {m.upper():^22}" for m in models) + f"| {'google km / min':>16}"
     print("\n" + header)
+    print(f"{'':<32}" + "".join(f"| {'km':>6}{'min':>6}{'sharp':>5}{'ms':>5} " for _ in models) + "|")
     print("-" * len(header))
-    shorter = longer = same = 0
+
+    wins = {m: 0 for m in models}
+    totals = {m: 0.0 for m in models}
+    counted = 0
     for (name, a, b), ref in zip(TRIPS, google):
         origins = find_snaps(G, index, a[0], a[1], 500.0)
         destinations = find_snaps(G, index, b[0], b[1], 500.0)
         if not origins or not destinations:
             print(f"{name:<32}  (no road within 500 m of an end point)")
             continue
+        row, mins = f"{name:<32}", {}
         try:
-            new, new_ms = run_model(G, 'restored', origins, destinations)
-            old, old_ms = run_model(G, 'flat', origins, destinations)
+            for m in models:
+                plan, ms = run_model(G, m, origins, destinations)
+                minutes, sharp = estimate_minutes(G, plan)
+                mins[m] = minutes
+                totals[m] += minutes
+                row += f"| {plan['distance_m'] / 1000:>6.2f}{minutes:>6.1f}{sharp:>5}{ms:>5.0f} "
         except Exception as exc:                                    # e.g. NetworkXNoPath
             print(f"{name:<32}  failed: {type(exc).__name__}: {exc}")
             continue
-        s_new, s_old = stats(G, new), stats(G, old)
-        change = 100.0 * (s_new['km'] - s_old['km']) / s_old['km'] if s_old['km'] else 0.0
-        if new['nodes'] == old['nodes']:
-            same += 1
-        elif change < -0.5:
-            shorter += 1
-        elif change > 0.5:
-            longer += 1
-        g_km = f"{ref['distance_m'] / 1000:.2f}" if ref else '-'
-        print(f"{name:<32}{s_new['km']:>12.2f}{s_old['km']:>9.2f}{change:>+7.1f}%"
-              f"{s_new['sharp']:>10}/{s_old['sharp']:<6}{s_new['main_pct']:>10.0f}/{s_old['main_pct']:<6.0f}"
-              f"{new_ms:>7.0f}/{old_ms:<5.0f}{g_km:>11}")
+        counted += 1
+        best = min(mins.values())
+        for m in models:
+            if mins[m] <= best + 0.05:
+                wins[m] += 1
+        g = f"{ref['distance_m'] / 1000:.1f} / {(ref['static_duration_s'] or ref['duration_s']) / 60:.1f}" if ref else '-'
+        print(row + f"| {g:>16}")
 
-    print(f"\nrestored vs flat: {shorter} trips shorter, {longer} longer, {same} identical route.")
+    print(f"\nOver {counted} trips: total estimated minutes  " + "  ".join(f"{m} {totals[m]:.1f}" for m in models))
+    print("Trips where each model is (within 3 s of) the quickest: " + "  ".join(f"{m} {wins[m]}" for m in models))
     print("""
 HOW TO READ THIS
-  change          restored route length versus the flat model (negative = the restored route is shorter).
-  sharp turns     direction changes of 60 degrees or more along the route (fewer = less zig-zag), restored / flat.
-  main-road %     share of the route on motorway/trunk/primary/secondary roads, restored / flat.
-  ms              planning time. The turn-aware search explores more states, so it is slower; tell me if it is too slow.
-  google km       Google's no-traffic two-wheeler distance, for context only (our goal is not to copy it).""")
+  min     ESTIMATED free-flow minutes with the same fitted speeds for every model (no live traffic). Lower is better.
+  sharp   direction changes of 60 degrees or more.
+  ms      planning time. The time model's heuristic is weaker (motorways are fast), so it explores more.
+  google  Google's no-traffic distance / minutes, for context only.
+  The time model optimises this very estimate, so it will usually win the 'min' column. That is expected, not proof:
+  what matters is whether the routes look right on the map and whether planning stays fast enough. Live traffic and
+  learning come next and will move routes away from roads that are slow right now.""")
 
 
 if __name__ == '__main__':

@@ -17,6 +17,17 @@ python router.py            # offline smoke test: loads graph, routes BNMIT -> M
 # Backend tests (standard-library unittest, run from the repo root)
 python -m unittest discover -s tests -t . -v
 python -m tests.bench_astar                  # old-vs-new A* timing on the real graph (loads the pkl)
+
+# Frontend unit + integration tests (Node's built-in runner; pure modules in lib/, plus lib/routeClient.ts against a real local HTTP server)
+node --test "tests/frontend/*.test.ts"
+
+# Backend integration tests: the real FastAPI app over HTTP on a tiny synthetic map (paid Google calls and MongoDB are stubbed)
+python -m unittest tests.test_api_integration -v
+
+# End-to-end against a RUNNING server on the real city map. Blank the paid keys so nothing external is called:
+#   $env:GOOGLE_PLACES_API_KEY=""; $env:GOOGLE_MAPS_API_KEY=""; $env:GOOGLE_ROADS_API_KEY=""; $env:MONGODB_URI=""
+#   python -m uvicorn api_server:app --port 8765      (wait for "[Index] Road index ready" and "[Landmarks] Ready")
+#   $env:BLR_E2E_URL="http://127.0.0.1:8765"; python -m unittest tests.test_e2e_real_server -v
 # Optional real-graph check (proof assumes every edge length >= its straight-line chord):
 #   $env:BLR_REAL_GRAPH = "1"; python -m unittest tests.test_astar_admissibility.RealGraphLengthTests -v
 
@@ -32,16 +43,19 @@ cd android && .\gradlew.bat assembleDebug    # -> android/app/build/outputs/apk/
 
 - There's no `requirements.txt`. Backend deps: `fastapi uvicorn osmnx networkx scikit-learn numpy httpx motor pymongo python-dotenv pydantic`. The README's pip line leaves out `motor` (async Mongo) and `scikit-learn`, which `ox.nearest_nodes` needs on unprojected graphs.
 - Local env: Python 3.12, osmnx 2.1, networkx 3.6.
-- `tests/` covers only A* correctness so far (`tests/test_astar_admissibility.py`). There are no frontend tests and no Python linter config. Use stdlib `unittest`; don't add pytest/vitest without asking.
+- Tests: stdlib `unittest` for Python and `node --test` for the pure TypeScript modules in `lib/` (see Commands). `tests/` is excluded from `tsconfig.json`. There is no Python linter config and no browser/React test runner; touch behaviour (press-and-hold, camera) can only be checked on a device. Don't add pytest/vitest/jest without asking.
 - The live graph (`Data Assets/bengaluru_graph.pkl`) has **230,427 nodes and 570,404 edges**, not the 308,643 / 740,822 the README states. It has no speed, travel-time or surface attributes.
 
 ## Pointing the frontend at a backend
 
-The backend URL is **hardcoded in two places**. Change both:
-- `lib/api.ts` → `getApiBase()` (search, routes, incidents)
-- `lib/tripTracker.ts` → `API_BASE` (journey start/complete/reroute)
+The backend address lives in **one place**: `lib/apiBase.ts` (`API_BASE`). `lib/api.ts` and `lib/tripTracker.ts` both import it. It reads `NEXT_PUBLIC_API_BASE` from `.env`, and falls back to the Azure VM (`http://4.193.145.212:8000`).
 
-Both currently point at the Azure VM (plain HTTP, port 8000). The localhost line is commented out next to it. The app can call plain HTTP only because `capacitor.config.ts` sets `androidScheme: 'http'` and `cleartext: true`, and the manifest sets `usesCleartextTraffic="true"`. `index.html` is a separate legacy prototype with its own hardcoded `http://127.0.0.1:8000`.
+- Next.js **inlines it at build time**. After changing it, run `npm run build`, then `npx cap sync android`, then rebuild the APK.
+- **Phone testing against your PC:** `NEXT_PUBLIC_API_BASE=http://192.168.x.x:8000` (the PC's Wi-Fi address, phone on the same Wi-Fi). `python api_server.py` already listens on `0.0.0.0`, and Windows Firewall must allow port 8000.
+- **Desktop browser:** `NEXT_PUBLIC_API_BASE=http://127.0.0.1:8000`. On a phone `127.0.0.1` means the phone itself, so it can't reach your PC.
+- **Azure VM:** the VM must run the current backend code, or the phone won't get the routing fixes.
+
+Plain HTTP works only because `capacitor.config.ts` sets `androidScheme: 'http'` and `cleartext: true`, and the manifest sets `usesCleartextTraffic="true"`. `index.html` is a separate legacy prototype with its own hardcoded `http://127.0.0.1:8000`.
 
 ---
 
@@ -50,7 +64,7 @@ Both currently point at the Azure VM (plain HTTP, port 8000). The localhost line
 ```
 TopSearchBar ──searchPlaces()──► Google Places (JS, in browser) ──fallback──► GET /search ──► Places API (New) → legacy Places → Nominatim
      │
-     ▼ origin/destination (also settable by tapping the map; activeInput decides which)
+     ▼ origin/destination: from search, or press-and-hold on the map (a plain tap does nothing)
 app/page.tsx loadRoute()
      │  mode 'shortest' → GET /route
      │  mode 'dynamic'  → GET /dynamic-route
@@ -111,15 +125,33 @@ GoogleMapContainer.tsx draws polylines; useNavigationEngine + useGPS drive live 
 
 ### Navigation runtime (`hooks/`, `lib/`)
 
-- **`useGPS`:** a permanent `watchPosition` with high accuracy and maxAge 2 s. Compass heading comes from `deviceorientationabsolute` (Android) or `webkitCompassHeading` (iOS), smoothed with an EMA (α 0.35). `effectiveHeading` is the GPS course when speed > 1.5 m/s and the compass otherwise.
-- **`useNavigationEngine`** runs on each GPS fix:
-  - Arrival is detected within 35 m of the end of the polyline.
-  - Nearest-segment lookup is windowed (`findDistanceToPolyline`).
-  - Off-route is triggered after **more than 38 m for more than 2 s**, with a **6 s cooldown**. It then calls `rerouteFromPosition` (current GPS → destination, same mode) and `POST /journeys/{id}/reroute`.
-- **ETA (`lib/geo.ts::calculateETA`, `NavigationFooter`):** a flat 26 km/h baseline, blended toward the live speed only above 6 m/s and capped at 45 km/h.
-- **"Fastest" mode** is decided client-side in `fetchBothRoutes`. The Shortest ETA is Google's traffic minutes, or distance at 22 km/h. The Dynamic ETA is distance at 27.5 km/h. `BottomActionBar` repeats this math. Keep the two in sync.
-- **Voice (`lib/speech.ts`):** Web Speech API, off by default, announcing at 250 m, 100 m and "now".
+Position pipeline (kept separate on purpose): **raw GPS -> `GpsFilter` -> filtered position -> `RouteMatcher` -> matched point on the route.**
+- `lib/mapMatching.ts` (pure, no imports): `GpsFilter` is an accuracy-weighted Kalman-style filter that rejects impossible jumps. `RouteMatcher` projects onto the **active route only** (windowed search, heading penalty when moving, snap threshold `max(15 m, 1.5 x accuracy)` with hysteresis).
+- **Off-route is judged on the UNSNAPPED filtered position** (`distanceM`), threshold `max(30 m, 2 x accuracy)`, 2 s persistence, 6 s cooldown. Snapping only decides where the marker is DRAWN. Never replace this with the snapped position.
+- `hooks/useNavigationEngine.ts`: one pass per GPS fix -> `NavProgress` (display position, matched route point, along-route distance, next maneuver, distance to it, road name). Also arrival, reroute trigger, distance travelled and voice.
+- `lib/navProgress.ts` (pure): places each backend maneuver along the route once (`mapManeuvers`), then `upcoming()` gives the next turn and the distance to it ALONG the road. `depart` is skipped.
+- `lib/voicePlan.ts` (pure): announcement stages `prepare` (about 300 m) / `near` (about 100 m) / `now`, scaled by speed, each stage once, band-skipping safe, reset on reroute. `lib/speech.ts` only speaks and reports via `onProblem()` when the device cannot. **In the Android app it uses the native plugin `@capacitor-community/text-to-speech`** (Android's WebView has no Web Speech engine, so the browser API is silent there); in a desktop browser it uses Web Speech. After installing or updating the plugin run `npx cap sync android`. Urgent cues interrupt, others queue. If the phone has no TTS voice data, a one-time toast says so. Voice defaults ON; `voiceGuidance.unlock()` is called from the Start tap because phones only allow speech after a gesture.
+- `components/Navigation/TurnByTurnBanner.tsx`: "Turn left onto X" + "200 m" + a "Then ..." line; separate off-route / rerouting states. Text helpers `maneuverTitle` and `formatManeuverDistance` are in `lib/geo.ts`.
+- **Timing (one model, `lib/eta.ts`):** the server returns `duration_s` for every route (`routing/snapping.py::estimate_duration_s`: road length / fitted free-flow speed per class from `FREE_FLOW_SPEED_KMH`, plus 5 s per sharp turn). `routeMinutes()` is used before the trip (route panel, "Fastest" comparison) and `EtaEstimator` while navigating: it starts from the planned pace and blends in the rider's REAL pace (distance travelled / elapsed time, which includes signals) with a weight that grows with distance, keeps the distance already covered across reroutes, smooths the result (25% per update) and counts down every second. `hooks/useTripEta.ts` also refreshes it every 5 s, so a rider stopped at a signal sees the arrival time slip. Do not add other ETA formulas.
+- **Speedometer:** `SpeedSmoother` (fast up, slower down, under 1.5 km/h reads 0). `hooks/useGPS.ts` derives the speed from movement when the phone reports none (Android WebView often gives `coords.speed = null`), which the speedometer, map matching and voice all rely on.
+- **Footer (`NavigationFooter`):** speedometer circle, time left, arrival clock time, distance left, end button.
 - **Journey telemetry (`lib/tripTracker.ts`):** fire-and-forget POSTs carrying an anonymous `localStorage` session UUID.
+
+### Map camera and rider marker (`components/Map/GoogleMapContainer.tsx`)
+
+- The map is a **vector** map (`renderingType=VECTOR`) so tilt and heading rotate smoothly.
+- **One animation loop** (requestAnimationFrame, outside React state) moves the rider marker (`AdvancedMarker`, `anchorPoint=CENTER`, position written imperatively), rotates the arrow by `riderHeading - mapHeading`, and while following calls `map.moveCamera({center, heading, tilt})` once per frame. A GPS fix only sets a new target; positions glide between fixes. The loop pauses while the app is hidden.
+- Event handlers and the loop read `liveRef` (latest props/state), never stale closures.
+- Dragging the map unlinks following (`dragstart` only; taps and pinch-zoom do not), shows the "Re-center" pill, and dispatches `camera-unlinked`. **Re-center** (`recenter-map` event): navigating -> back on the rider, zoom 18, heading-up (or north-up if the compass is in north-up mode). The map uses the styled Map ID `ee3c7f039aa26cded2f28d04` (override: `NEXT_PUBLIC_GOOGLE_MAP_ID`), a vector map without 3D buildings, so heading-up navigation tilts to 45 degrees (`NEXT_PUBLIC_NAV_TILT` overrides; north-up is flat). With the demo Map ID tilt defaults to 0 because tilting extrudes 3D buildings over the roads; browsing -> centre on the rider, flat, north-up, zoom 16. The compass toggles heading-up / north-up while navigating, and resets to north when browsing; it is hidden while the map is north-up and not navigating.
+- **Map taps are ignored while navigating.** The route line is split per fix by moving only the split vertex (`path.setAt`), not by rebuilding the arrays.
+- After a trip, `resetToStart()` in `app/page.tsx` clears the route and pins and recentres (`ArrivalModal` -> **Done**).
+
+### Choosing a destination, and route requests (`app/page.tsx`, `lib/`)
+
+- **Press-and-hold on the map** (about 0.55 s, within 12 px) drops an orange pin and opens `PlaceSheet` (**Directions** / **Start here**), like Google Maps. `lib/longPress.ts` decides what counts as a hold; touch is handled at DOM level and converted with the map's `OverlayView` projection (exact when the map is rotated), the mouse uses map events, and right-click works too. A tap, a drag, a pinch or a zoom never fires it, and `clickableIcons={false}` stops Google's own place pop-ups. **Never while navigating.** `lib/pinActions.ts::applyPinAction` decides what the buttons do: **Directions** sets the destination and, with no start chosen, uses the rider's GPS location; the same happens when a destination is picked in search (`handleSelectDestination`).
+- **Route requests: latest wins.** `loadRoute` is debounced (250 ms) and every request takes a token from `lib/latest.ts`; a superseded answer is dropped silently. `lib/routeClient.ts::requestRoute` does the HTTP: a request cancelled by a newer one returns `aborted: true` (no error, no wiped route, no spinner change); a network failure is retried twice; "server error", "too slow" and "unreachable" have different messages. Identical toasts are not shown twice. Never turn an `AbortError` into an error message again: that was the always-on "failed to fetch directions" toast when tapping quickly.
+- **Traffic jam points are snapped to the map in ONE batched `ox.nearest_nodes` call** (`dynamic_route`). One call per point cost 0.7 s each on the real map, so a route with 60 jam points took 40+ s and the app's 25 s time-out fired. Never call `ox.nearest_nodes` in a loop on the full graph.
+- The server makes its console output safe (`reconfigure(errors="replace")` at the top of `api_server.py`): printing an emoji to a redirected Windows stream used to stop it starting.
 
 ---
 
@@ -187,7 +219,7 @@ Verify before relying on any of these. Fix them only when asked.
 3. **No turn penalties exist in code.** A* is node-based `nx.astar_path`, not the state-expanded, turn-aware search the README describes.
 4. **Road multipliers contradict the README.** In code, primary roads (1.0) are *cheaper* than residential (1.10). The README says arterials are 2.0 to 2.2 and residential 1.0.
 5. **No alternatives endpoint.** `build_split_route_candidates` (the perpendicular-offset generator) exists in `routing/algorithms.py` but no endpoint calls it. It only applies the detour filter (≤ 1.20), with no overlap filter. "Fastest" mode compares Shortest against Dynamic instead.
-6. **No turn-by-turn data.** The backend never returns `maneuvers`, so `TurnByTurnBanner`, the step list in `BottomActionBar` and the voice turn prompts never get any. Only arrival, off-route and reroute work.
+6. ~~No turn-by-turn data~~ **Fixed.** The backend returns `maneuvers` again; the banner and voice use them (see Navigation runtime).
 7. **Search fallbacks need legacy Places,** which isn't enabled, so they fail. Only Places (New) and Nominatim actually work.
 8. **JSON map styles are ignored** because `mapId` is set, as described above.
 9. **Rerouted journeys stay orphaned.** Rerouting creates a new journey doc each time, but `activeJourneyIdRef` keeps the original ID, so the new docs stay `planned` forever.

@@ -17,7 +17,7 @@ from core.config import (
     FLYOVER_MAIN_ROAD_MULTIPLIER,
     TURN_PENALTY_MODERATE_M,
     TURN_PENALTY_SHARP_M,
-    TWO_WHEELER_ROAD_PENALTIES,
+    TWO_WHEELER_ROAD_PENALTIES_HIERARCHY as TWO_WHEELER_ROAD_PENALTIES,
 )
 from routing.algorithms import (
     astar_path_turns,
@@ -32,6 +32,21 @@ from routing.graph_qa import RoadIndex
 from routing.snapping import find_snaps, plan_route
 from tests.test_astar_admissibility import SEEDS, FakeBlacklist, FakeGraphManager, Scenario
 from tests.test_graph_qa import LAT0, at
+
+
+
+# These tests' expected numbers assume the paper's impedance hierarchy; the time model has its own tests (test_time_cost.py).
+def setUpModule():
+    global _table_patch, _flyover_patch
+    _table_patch = mock.patch('routing.algorithms.TWO_WHEELER_ROAD_PENALTIES', TWO_WHEELER_ROAD_PENALTIES)
+    _flyover_patch = mock.patch('routing.algorithms.FLYOVER_EXCEPTION_ENABLED', True)     # the paper model includes it
+    _table_patch.start()
+    _flyover_patch.start()
+
+
+def tearDownModule():
+    _flyover_patch.stop()
+    _table_patch.stop()
 
 
 def named_graph(roads):

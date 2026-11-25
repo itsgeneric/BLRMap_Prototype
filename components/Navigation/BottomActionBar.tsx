@@ -4,6 +4,7 @@ import React, { useState } from 'react';
 import { Navigation, Eye, List, ChevronUp, ChevronDown, Check, Zap, ArrowRight } from 'lucide-react';
 import { RouteResponse, RouteMode } from '@/lib/types';
 import { cleanManeuverText, formatDistance } from '@/lib/geo';
+import { routeMinutes } from '@/lib/eta';
 
 interface BottomActionBarProps {
   routeData: RouteResponse | null;
@@ -37,27 +38,16 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
   const maneuvers = routeData.maneuvers || [];
   const distanceKm = routeData.distance_km || 0;
 
-  // Accurate Durations
-  const liveTrafficBase = dynamicRouteData?.google_base_duration_mins;
+  // Durations: one model for every route (lib/eta.ts routeMinutes = the server's planned duration), the same one the
+  // navigation screen starts from.
+  const shortestDurationMins = shortestRouteData ? routeMinutes(shortestRouteData) : 0;
+  const dynamicDurationMins = dynamicRouteData ? routeMinutes(dynamicRouteData) : 0;
 
-  const shortestDurationMins = shortestRouteData
-    ? liveTrafficBase
-      ? Math.round(liveTrafficBase)
-      : Math.max(2, Math.round(((shortestRouteData.distance_km || 0) / 22) * 60))
-    : 0;
-
-  const dynamicDurationMins = dynamicRouteData
-    ? Math.max(2, Math.round(((dynamicRouteData.distance_km || 0) / 27.5) * 60))
-    : 0;
-
-  const currentDurationMins =
-    isFastestMode
-      ? selectedRouteType === 'dynamic'
-        ? dynamicDurationMins
-        : shortestDurationMins
-      : routeData.google_base_duration_mins
-      ? Math.round(routeData.google_base_duration_mins)
-      : Math.max(2, Math.round(((distanceKm || 0) / 24) * 60));
+  const currentDurationMins = isFastestMode
+    ? selectedRouteType === 'dynamic'
+      ? dynamicDurationMins
+      : shortestDurationMins
+    : routeMinutes(routeData);
 
   const timeDiffMins = Math.abs(shortestDurationMins - dynamicDurationMins);
   const isDynamicFaster = dynamicDurationMins < shortestDurationMins;

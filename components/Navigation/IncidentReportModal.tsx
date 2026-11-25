@@ -218,13 +218,16 @@ export const IncidentReportModal: React.FC<IncidentReportModalProps> = ({
   return (
     <>
       {/* ── 1. Floating Report Action Button (Bottom Right) ───────────── */}
-      <div className="fixed right-4 sm:right-6 bottom-[100px] sm:bottom-[104px] z-[1001] pointer-events-auto">
+      <div
+        style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 116px)' }}
+        className="fixed right-4 sm:right-6 z-[1001] pointer-events-auto"
+      >
         <button
           type="button"
           onClick={() => setSheetOpen(true)}
           title="Report incident"
           aria-label="Report incident"
-          className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-white text-amber-500 shadow-2xl shadow-black/40 border border-slate-300 flex items-center justify-center hover:bg-slate-50 active:scale-95 transition cursor-pointer"
+          className="w-12 h-12 rounded-full bg-white text-amber-500 shadow-2xl shadow-black/40 border border-slate-300 flex items-center justify-center hover:bg-slate-50 active:scale-95 transition cursor-pointer"
         >
           {/* Google Maps Amber Warning Triangle with '+' icon */}
           <div className="relative flex items-center justify-center">

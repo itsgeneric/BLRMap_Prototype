@@ -22,7 +22,7 @@ from unittest import mock
 
 import networkx as nx
 
-from core.config import GRAPH_PKL_PATH, TWO_WHEELER_ROAD_PENALTIES
+from core.config import GRAPH_PKL_PATH, TWO_WHEELER_ROAD_PENALTIES_HIERARCHY as TWO_WHEELER_ROAD_PENALTIES
 from core.config import FLYOVER_MAIN_ROAD_MULTIPLIER
 from routing.algorithms import (
     ROUNDABOUT_MULTIPLIER_DEFAULT,
@@ -37,6 +37,20 @@ from routing.algorithms import (
     two_wheeler_cost_fn,
     two_wheeler_edge_cost,
 )
+
+
+# These tests' expected numbers assume the paper's impedance hierarchy; the time model has its own tests (test_time_cost.py).
+def setUpModule():
+    global _table_patch, _flyover_patch
+    _table_patch = mock.patch('routing.algorithms.TWO_WHEELER_ROAD_PENALTIES', TWO_WHEELER_ROAD_PENALTIES)
+    _flyover_patch = mock.patch('routing.algorithms.FLYOVER_EXCEPTION_ENABLED', True)     # the paper model includes it
+    _table_patch.start()
+    _flyover_patch.start()
+
+
+def tearDownModule():
+    _flyover_patch.stop()
+    _table_patch.stop()
 
 HIGHWAYS = [
     'motorway', 'motorway_link', 'trunk', 'primary', 'secondary', 'tertiary', 'tertiary_link',

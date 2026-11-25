@@ -42,6 +42,9 @@ MAX_SNAP_DISTANCE_M = float(os.getenv("MAX_SNAP_DISTANCE_M", "500.0"))
 # Developer-only road-quality tools (the /qa/* endpoints and the /qa web page). OFF by default because they call the
 # Google Routes API on demand and build a ~100 MB spatial index at startup. Set ENABLE_QA_TOOLS=true in .env locally.
 ENABLE_QA_TOOLS = os.getenv("ENABLE_QA_TOOLS", "false").strip().lower() in ("1", "true", "yes", "on")
+# Shadow mode (default ON): the Roads-API ghost-road check only LOGS what it would blacklist and never bans a road or
+# re-routes. Set VERIFY_SHADOW_MODE=false in .env to bring the old banning behaviour back.
+VERIFY_SHADOW_MODE = os.getenv("VERIFY_SHADOW_MODE", "true").strip().lower() in ("1", "true", "yes", "on")
 BLACKLIST_PENALTY_MULTIPLIER = float(os.getenv("BLACKLIST_PENALTY_MULTIPLIER", "10000.0"))
 
 # Anti-Rat-Running: extra cost (metres) when a main-road node leads onto a minor residential alley.
@@ -57,7 +60,11 @@ TURN_PENALTY_MODERATE_M = 8.0        # direction change of TURN_THRESHOLD_MODERA
 TURN_THRESHOLD_SHARP_DEG = 60.0
 TURN_THRESHOLD_MODERATE_DEG = 30.0
 
-# Flyover exception: a bridge/flyover on a main road is cheaper than any ground road (it skips the junctions and signals).
+# Flyover exception: a bridge/flyover on a main road costs FLYOVER_MAIN_ROAD_MULTIPLIER per metre, cheaper than ANY ground road.
+# OFF by default: it makes the elevated expressways (Electronic City Flyover, Silk Board ...) the cheapest roads on the map, so
+# trips such as AGS Layout -> Electronic City ran 13 km on highways and were ~2 km LONGER than the inner-road route. For a
+# two-wheeler router that prefers inner roads that is the wrong default. FLYOVER_EXCEPTION=true in .env turns it back on.
+FLYOVER_EXCEPTION_ENABLED = os.getenv("FLYOVER_EXCEPTION", "false").strip().lower() in ("1", "true", "yes", "on")
 FLYOVER_MAIN_ROAD_MULTIPLIER = 0.8
 
 # Graph cleanup: which `access` tags mean "the public cannot drive here".
@@ -100,11 +107,42 @@ INNER_ROAD_BIASED_TYPES = {
     'unclassified', 'service', 'road'
 }
 
-# Cost per metre by road class (multiplies length). This is the "was working well" impedance hierarchy from the paper:
-# congested arterials are expensive and inner roads are cheap, which is what makes two-wheeler routes shorter and
-# steers them away from main-road traffic. (Restored 2026-11-23; it had been flattened to primary 1.0 / residential 1.10,
-# which favoured arterials and lengthened routes.) Turn penalties and the flyover exception complete the model.
-TWO_WHEELER_ROAD_PENALTIES = {
+# ---------------------------------------------------------------------------------------------------------------
+# Road-class cost per metre. Two models, chosen by DYNAMIC_COST_MODEL (default "hierarchy" = the "was working well" weights):
+#
+#   "time"       cost = length / speed. Every class gets a free-flow SPEED, so a longer route on faster roads beats a shorter
+#                one on slower roads, and distance still counts. The speeds were FITTED, not guessed: tests/graph_qa_benchmark.py
+#                (40 Bengaluru trips, 2026-11-23) solved "Google's no-traffic duration = sum(length_on_class / speed)" by
+#                non-negative least squares (median error 7%, p90 17.6%). Classes with too little data share a tier speed:
+#                  motorway 66.1, trunk 28.2, primary 20.0 / secondary 19.6 / tertiary 21.8 -> pooled arterial 20.6 (their
+#                  differences are inside the fit error), residential 16.3. *_link takes its parent class (as in the fit).
+#                  living_street, unclassified, service, road were not separable in the data: ASSUMED = residential speed.
+#                The multiplier is REF_SPEED / speed, so an arterial = 1.0 and the cost stays in "metres at arterial speed";
+#                turn penalties (metres) and the flyover factor keep their meaning. Traffic by hour is the next step.
+#   "hierarchy"  the paper's impedance table (arterials expensive, inner roads cheap): avoids main roads regardless of
+#                how fast or empty they are. Kept for comparison and as a fallback.
+# ---------------------------------------------------------------------------------------------------------------
+DYNAMIC_COST_MODEL = os.getenv("DYNAMIC_COST_MODEL", "hierarchy").strip().lower()
+if DYNAMIC_COST_MODEL not in ("time", "hierarchy"):
+    raise ValueError(f"DYNAMIC_COST_MODEL must be 'time' or 'hierarchy', got {DYNAMIC_COST_MODEL!r}")
+
+FREE_FLOW_SPEED_KMH = {
+    'motorway': 66.1, 'motorway_link': 66.1,
+    'trunk': 28.2, 'trunk_link': 28.2,
+    'primary': 20.6, 'primary_link': 20.6,
+    'secondary': 20.6, 'secondary_link': 20.6,
+    'tertiary': 20.6, 'tertiary_link': 20.6,
+    'residential': 16.3, 'living_street': 16.3, 'unclassified': 16.3, 'service': 16.3, 'road': 16.3,
+}
+REFERENCE_SPEED_KMH = 20.6
+
+TWO_WHEELER_ROAD_PENALTIES_TIME = {
+    road_class: round(REFERENCE_SPEED_KMH / speed, 4) for road_class, speed in FREE_FLOW_SPEED_KMH.items()
+}
+
+# The paper's impedance hierarchy (restored 2026-11-23 from "was working well"; it had been flattened to primary 1.0 /
+# residential 1.10 on 2026-11-15, which favoured arterials and lengthened routes).
+TWO_WHEELER_ROAD_PENALTIES_HIERARCHY = {
     'motorway': 4.0,
     'motorway_link': 3.0,
     'trunk': 3.0,
@@ -121,6 +159,10 @@ TWO_WHEELER_ROAD_PENALTIES = {
     'service': 0.9,
     'road': 1.1,
 }
+
+TWO_WHEELER_ROAD_PENALTIES = (
+    TWO_WHEELER_ROAD_PENALTIES_TIME if DYNAMIC_COST_MODEL == "time" else TWO_WHEELER_ROAD_PENALTIES_HIERARCHY
+)
 
 FILTER_DISCOUNT_PER_JUNCTION = 0.985
 FILTER_DISCOUNT_FLOOR = 0.85

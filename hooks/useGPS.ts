@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { GPSPosition } from '@/lib/types';
+import { haversineMeters } from '@/lib/geo';
 
 interface UseGPSOptions {
   enableCompass?: boolean;
@@ -15,6 +16,7 @@ export function useGPS(options: UseGPSOptions = { enableCompass: true }) {
   const [error, setError] = useState<string | null>(null);
 
   const prevCoords = useRef<{ lat: number; lng: number } | null>(null);
+  const prevFix = useRef<{ lat: number; lng: number; ts: number } | null>(null);
   const gpsPositionRef = useRef<GPSPosition | null>(null);
   const headingSmoothedRef = useRef<number>(0);
   const deviceHeadingRef = useRef<number>(0);
@@ -131,13 +133,29 @@ export function useGPS(options: UseGPSOptions = { enableCompass: true }) {
           }
         }
 
+        // Speed: the phone's own value when it gives one; otherwise worked out from how far we moved since the last fix
+        // (Android WebView often reports null). Movement below GPS noise counts as standing still.
+        let speed = pos.coords.speed !== null && pos.coords.speed >= 0 ? pos.coords.speed : null;
+        if (speed === null) {
+          speed = 0;
+          const prev = prevFix.current;
+          if (prev) {
+            const dt = (pos.timestamp - prev.ts) / 1000;
+            if (dt >= 0.5 && dt <= 15) {
+              const d = haversineMeters(prev.lat, prev.lng, pos.coords.latitude, pos.coords.longitude);
+              speed = d >= Math.max(3, 0.3 * (pos.coords.accuracy || 10)) ? d / dt : 0;
+            }
+          }
+        }
+        prevFix.current = { lat: pos.coords.latitude, lng: pos.coords.longitude, ts: pos.timestamp };
+
         prevCoords.current = { lat: pos.coords.latitude, lng: pos.coords.longitude };
 
         const currentPos: GPSPosition = {
           lat: Number(pos.coords.latitude.toFixed(6)),
           lng: Number(pos.coords.longitude.toFixed(6)),
           heading: heading !== null && !isNaN(heading) ? Math.round(heading) : deviceHeadingRef.current,
-          speed: pos.coords.speed !== null && pos.coords.speed >= 0 ? pos.coords.speed : 0,
+          speed,
           accuracy: pos.coords.accuracy,
           timestamp: pos.timestamp,
         };

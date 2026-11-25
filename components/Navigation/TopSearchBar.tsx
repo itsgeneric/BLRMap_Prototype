@@ -212,7 +212,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
                   setFocusedField('origin');
                   if (setActiveInput) setActiveInput('origin');
                 }}
-                placeholder="Choose start location or tap map..."
+                placeholder="Search start, or press and hold the map"
                 className={`w-full bg-[#090d16] border text-xs sm:text-xs text-slate-100 placeholder:text-slate-500 pl-3 pr-20 sm:pr-20 py-1.5 sm:py-1.5 rounded-xl sm:rounded-xl outline-none transition duration-150 ${
                   focusedField === 'origin' || activeInput === 'origin'
                     ? 'border-sky-400 ring-2 ring-sky-500/25 bg-[#060910]'
@@ -248,7 +248,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
                   setFocusedField('destination');
                   if (setActiveInput) setActiveInput('destination');
                 }}
-                placeholder="Choose destination or tap map..."
+                placeholder="Search destination, or press and hold the map"
                 className={`w-full bg-[#090d16] border text-xs sm:text-xs text-slate-100 placeholder:text-slate-500 pl-3 pr-8 py-1.5 sm:py-1.5 rounded-xl sm:rounded-xl outline-none transition duration-150 ${
                   focusedField === 'destination' || activeInput === 'destination'
                     ? 'border-orange-400 ring-2 ring-orange-500/25 bg-[#060910]'

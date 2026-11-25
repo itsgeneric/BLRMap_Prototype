@@ -24,7 +24,7 @@ import numpy as np
 import networkx as nx
 import osmnx as ox
 
-from core.config import COLLAPSE_MICRO_LOOPS
+from core.config import COLLAPSE_MICRO_LOOPS, FREE_FLOW_SPEED_KMH
 from routing.algorithms import (
     astar_multi,
     astar_turns,
@@ -33,6 +33,7 @@ from routing.algorithms import (
     collapse_micro_loops,
     generate_route_maneuvers,
     haversine_m,
+    turn_angle_deg,
     length_cost_fn,
     length_cost_floor,
     min_cost_multiplier,
@@ -40,7 +41,7 @@ from routing.algorithms import (
     _dedupe_nodes as _dedupe_node_ids,
     _resolve_blacklist,
 )
-from routing.graph_qa import INDEX_SPACING_M
+from routing.graph_qa import INDEX_SPACING_M, edge_class_group
 
 
 class NoRoadNearby(Exception):
@@ -62,6 +63,7 @@ class Snap:
     along_m: float = 0.0       # distance from the edge's start (u) to `point`
     length_m: float = 0.0      # geometric length of the edge
     shape: list = field(default_factory=list)   # [(lat, lng), ...] edge shape, oriented u -> v
+    access_m: float = 0.0      # extra cost (metres) of reaching this start/end from the pin: only for junction candidates
 
     def summary(self):
         return {"lat": round(self.point[0], 6), "lng": round(self.point[1], 6), "distance_m": round(self.distance_m, 1)}
@@ -165,6 +167,39 @@ def snap_to_node(G, lat, lng):
     )
 
 
+FAR_PIN_M = 30.0                 # a pin farther than this from every road is "off the road"
+JUNCTION_CANDIDATES = 6
+JUNCTION_EXTRA_RADIUS_M = 150.0
+
+
+def nearby_junction_snaps(G, index, lat, lng, nearest_road_m, limit=JUNCTION_CANDIDATES):
+    """
+    Nearby road JUNCTIONS as alternative start/end points for a pin that is off the road. Snapping only to the nearest road
+    segment can lock the route onto a one-way segment and force a long way round; a junction can be left or entered in any
+    direction. Each candidate carries its straight-line distance from the pin as `access_m` (a ranking cost: the planner
+    picks whichever candidate gives the cheapest whole trip). Nothing is drawn between the pin and the junction.
+    """
+    x, y = index.proj.forward(lat, lng)
+    pt = np.array([[float(x), float(y)]])
+    hits = index.tree.query_radius(pt, r=nearest_road_m + JUNCTION_EXTRA_RADIUS_M + INDEX_SPACING_M)[0]
+    if len(hits) == 0:
+        return []
+    nodes = set()
+    for eid in np.unique(index.edge_ids[hits]):
+        u, v, _ = index.edges[int(eid)]
+        nodes.add(u)
+        nodes.add(v)
+    found = []
+    for n in nodes:
+        p = (float(G.nodes[n]['y']), float(G.nodes[n]['x']))
+        d = haversine_m(lat, lng, p[0], p[1])
+        if d <= nearest_road_m + JUNCTION_EXTRA_RADIUS_M:
+            found.append(Snap(pin=(lat, lng), point=p, distance_m=d, node_after=n, node_before=n,
+                              after_coords=[list(p)], before_coords=[list(p)], after_m=0.0, before_m=0.0, access_m=d))
+    found.sort(key=lambda s: s.distance_m)
+    return found[:limit]
+
+
 def _sub_polyline(shape, f0, f1):
     """The part of `shape` between fractions f0 <= f1 of its length, as [[lat, lng], ...]."""
     cum = [0.0]
@@ -183,6 +218,46 @@ def _sub_polyline(shape, f0, f1):
 
     inside = [p for p, c in zip(shape, cum) if f0 * total < c < f1 * total]
     return [list(p) for p in _dedupe([at(f0)] + inside + [at(f1)])]
+
+
+# ----------------------------------------------------------------------------------------------- planned duration
+
+SHARP_TURN_DELAY_S = 5.0     # slowing down and turning at a junction (a turn of 60 degrees or more)
+DEFAULT_SPEED_KMH = 16.3     # residential-type speed, used for a road class with no fitted speed
+
+
+def _speed_mps(edge_attrs):
+    return FREE_FLOW_SPEED_KMH.get(edge_class_group(edge_attrs.get('highway')), DEFAULT_SPEED_KMH) / 3.6
+
+
+def estimate_duration_s(G, nodes, o, d, direct_distance_m=None):
+    """
+    Planned travel time of a route in seconds: length of every road / its free-flow speed (core/config.py FREE_FLOW_SPEED_KMH,
+    fitted from Google's no-traffic times), plus SHARP_TURN_DELAY_S per sharp turn. This is the number the app shows before the
+    trip and starts from while navigating; it then adapts to the rider's real pace (lib/eta.ts).
+    """
+    if not nodes:                                               # both pins on one road segment
+        if o.edge and direct_distance_m:
+            u, v, key = o.edge
+            return direct_distance_m / _speed_mps(G[u][v][key])
+        return 0.0
+
+    seconds = 0.0
+    if o.edge:
+        u, v, key = o.edge
+        seconds += o.after_m / _speed_mps(G[u][v][key])
+    for a, b in zip(nodes, nodes[1:]):
+        best = min(G[a][b].values(), key=lambda e: float(e.get('length', 1.0)))
+        seconds += float(best.get('length', 0.0)) / _speed_mps(best)
+    if d.edge:
+        u, v, key = d.edge
+        seconds += d.before_m / _speed_mps(G[u][v][key])
+
+    # the turns include the junction where the rider leaves the road the pin sits on, and the one onto the destination's road
+    ext = ([o.node_before] if o.edge else []) + list(nodes) + ([d.node_after] if d.edge else [])
+    ext = _dedupe_node_ids(ext)
+    sharp = sum(1 for a, b, c in zip(ext, ext[1:], ext[2:]) if turn_angle_deg(G, a, b, c) >= 60.0)
+    return seconds + sharp * SHARP_TURN_DELAY_S
 
 
 # ----------------------------------------------------------------------------------------------- maneuvers
@@ -227,17 +302,27 @@ def _route_maneuvers(G, nodes, o, d):
 
 # ----------------------------------------------------------------------------------------------- planning
 
+LANDMARK_MIN_TRIP_M = 3000.0      # shorter trips are already fast with the plain heuristic; landmarks have a fixed ~150 ms cost
+
+
+def _is_long_trip(G, sources, targets):
+    s = G.nodes[next(iter(sources))[1]]
+    t = G.nodes[next(iter(targets))]
+    return haversine_m(s['y'], s['x'], t['y'], t['x']) >= LANDMARK_MIN_TRIP_M
+
 def _edge_cost(weight, G, snap):
     u, v, key = snap.edge
     return weight(u, v, {key: G[u][v][key]})
 
 
 def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, congested_nodes=None,
-               incident_nodes=None, blacklist=None, turn_aware=True):
+               incident_nodes=None, blacklist=None, turn_aware=True, landmarks=None):
     """
     mode: 'shortest' (distance x blacklist) or 'dynamic' (two-wheeler cost model). Both add turn penalties.
     origins / destinations: lists of Snap (from find_snaps or snap_to_node).
     turn_aware=False uses the old node-based search (only for comparing cost models).
+    landmarks: optional routing.landmarks.Landmarks; used for 'dynamic' when valid_for() says its bounds still hold
+    (same cost table, no surface/blacklist factor below 1), which makes the search several times faster.
     Returns {nodes, coords, distance_m, origin_snap, destination_snap, maneuvers}; raises nx.NetworkXNoPath if unreachable.
     `coords` starts at the origin's point ON the road and ends at the destination's point ON the road.
     """
@@ -256,12 +341,12 @@ def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, conges
 
     sources, targets, src_snap, dst_snap = {}, {}, {}, {}
     for o in origins:
-        cost = _edge_cost(weight, G, o) * (o.after_m / o.length_m) if o.edge and o.length_m > 0 else 0.0
+        cost = (_edge_cost(weight, G, o) * (o.after_m / o.length_m) if o.edge and o.length_m > 0 else 0.0) + o.access_m
         key = start_key(o)
         if cost < sources.get(key, float('inf')):
             sources[key], src_snap[key] = cost, o
     for d in destinations:
-        cost = _edge_cost(weight, G, d) * (d.before_m / d.length_m) if d.edge and d.length_m > 0 else 0.0
+        cost = (_edge_cost(weight, G, d) * (d.before_m / d.length_m) if d.edge and d.length_m > 0 else 0.0) + d.access_m
         if cost < targets.get(d.node_before, float('inf')):
             targets[d.node_before], dst_snap[d.node_before] = cost, d
 
@@ -277,7 +362,11 @@ def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, conges
     result = None
     try:
         if turn_aware:
-            nodes, total, start = astar_turns(G, sources, targets, weight, multiplier)
+            heuristic = None
+            if (mode != 'shortest' and landmarks is not None and _is_long_trip(G, sources, targets)
+                    and landmarks.valid_for(penalties, graph_mgr, bl)):
+                heuristic = landmarks.heuristic(targets, multiplier, [k[1] for k in sources])
+            nodes, total, start = astar_turns(G, sources, targets, weight, multiplier, heuristic=heuristic)
             result = (nodes, total, src_snap[start])
         else:
             nodes, total = astar_multi(G, sources, targets, weight, multiplier)
@@ -291,6 +380,7 @@ def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, conges
         coords = _sub_polyline(o.shape, o.along_m / o.length_m, d.along_m / o.length_m)
         distance_m = d.along_m - o.along_m
         return {"nodes": [], "coords": coords, "distance_m": distance_m,
+                "duration_s": round(estimate_duration_s(G, [], o, d, distance_m), 1),
                 "origin_snap": o.summary(), "destination_snap": d.summary(),
                 "maneuvers": _direct_maneuvers(G, o, d, distance_m)}
 
@@ -302,5 +392,6 @@ def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, conges
     coords = o.after_coords + body[1:] + d.before_coords[1:]
     distance_m = o.after_m + calc_route_distance(G, nodes) + d.before_m
     return {"nodes": nodes, "coords": coords, "distance_m": distance_m,
+            "duration_s": round(estimate_duration_s(G, nodes, o, d), 1),
             "origin_snap": o.summary(), "destination_snap": d.summary(),
             "maneuvers": _route_maneuvers(G, nodes, o, d)}

@@ -33,6 +33,8 @@ export interface RouteResponse {
   journey_id?: string;
   path?: LatLng[];
   distance_km?: number;
+  /** planned travel time in seconds (the server sums road length / free-flow speed per road class, plus turn delays) */
+  duration_s?: number;
   weighted_cost?: number;
   best_strategy?: string;
   google_base_duration_mins?: number | null;
@@ -40,6 +42,8 @@ export interface RouteResponse {
   candidate_routes?: CandidateRoute[];
   maneuvers?: TurnManeuver[];
   waypoints_used?: number;
+  /** true when the request was cancelled because a newer one replaced it: not an error, nothing to show */
+  aborted?: boolean;
   /** Where the route really starts / ends (on a road) and how far the pin was from it. */
   origin_snap?: SnapInfo | null;
   destination_snap?: SnapInfo | null;
@@ -194,3 +198,22 @@ export interface RoadCoverageResponse {
 }
 
 
+
+export interface ModelRoute {
+  key: 'shortest' | 'hierarchy' | 'time';
+  label: string;
+  error?: string;
+  path?: LatLng[];
+  distance_km?: number;
+  minutes?: number;
+  sharp_turns?: number;
+  pct_fast?: number;
+  pct_arterial?: number;
+  pct_inner?: number;
+}
+
+export interface CompareModelsResponse {
+  status: 'success' | 'error';
+  message?: string;
+  routes?: ModelRoute[];
+}

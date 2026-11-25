@@ -9,7 +9,7 @@ from core.config import (
     DEFAULT_ROUTE_SPLIT_FRACTIONS, DETOUR_TOLERANCE,
     MAJOR_TO_MINOR_TRANSITION_PENALTY_M, MINOR_ALLEY_TYPES,
     TURN_PENALTY_SHARP_M, TURN_PENALTY_MODERATE_M, TURN_THRESHOLD_SHARP_DEG, TURN_THRESHOLD_MODERATE_DEG,
-    FLYOVER_MAIN_ROAD_MULTIPLIER,
+    FLYOVER_MAIN_ROAD_MULTIPLIER, FLYOVER_EXCEPTION_ENABLED,
 )
 
 # Default cost multiplier for roundabout edges (a roundabout is slightly cheaper than a plain road).
@@ -113,8 +113,8 @@ def two_wheeler_edge_cost(edge_data, graph_mgr, penalties=None, u=None, v=None, 
     bridge = edge_data.get('bridge')
     if isinstance(bridge, list):
         bridge = bridge[0] if bridge else None
-    if bridge and str(bridge).lower() not in ('no', 'false', '0') and hw in MAIN_ROAD_TYPES:
-        penalty = FLYOVER_MAIN_ROAD_MULTIPLIER
+    if FLYOVER_EXCEPTION_ENABLED and bridge and str(bridge).lower() not in ('no', 'false', '0') and hw in MAIN_ROAD_TYPES:
+        penalty = min(penalty, FLYOVER_MAIN_ROAD_MULTIPLIER)
 
     # Dynamic Congestion Penalty (avoid Google Maps traffic jams)
     if congested_nodes and (u in congested_nodes or v in congested_nodes):
@@ -245,8 +245,8 @@ def min_cost_multiplier(penalties=None, graph_mgr=None, blacklist=None):
     Lower bound m on the multiplicative part M of two_wheeler_edge_cost for ANY edge, derived from the
     tables the cost function actually reads (no safety margin):
 
-      road class   min(1.0, smallest value in the penalty table, flyover multiplier)
-                   1.0 covers highway types not in the table; the flyover exception can set a main road to 0.8
+      road class   min(1.0, smallest value in the penalty table, flyover multiplier if the flyover exception is enabled)
+                   1.0 covers highway types not in the table; the (optional) flyover exception can set a main road to 0.8
       congestion   1.0   (x25 only ever raises the cost)
       incident     1.0   (applied only when > 1)
       roundabout   min(1.0, _roundabout_multiplier)   (applies only to junction=roundabout edges)
@@ -260,7 +260,7 @@ def min_cost_multiplier(penalties=None, graph_mgr=None, blacklist=None):
     class_values = [_require_positive(f"road class '{k}'", val)
                     for k, val in penalty_map.items() if not str(k).startswith('_')]
     flyover = _require_positive('flyover multiplier', FLYOVER_MAIN_ROAD_MULTIPLIER)
-    class_floor = min([1.0, flyover] + class_values)
+    class_floor = min([1.0] + class_values + ([flyover] if FLYOVER_EXCEPTION_ENABLED else []))
 
     roundabout = _require_positive('_roundabout_multiplier',
                                    penalty_map.get('_roundabout_multiplier', ROUNDABOUT_MULTIPLIER_DEFAULT))
@@ -402,7 +402,7 @@ def turn_penalty_m(graph, prev_node, current_node, next_node):
         return TURN_PENALTY_MODERATE_M
     return 0.0
 
-def astar_turns(graph, sources, targets, weight, multiplier, turn_cost=None):
+def astar_turns(graph, sources, targets, weight, multiplier, turn_cost=None, heuristic=None):
     """
     Turn-aware A*: the search state is (previous node, node), so a turn costs what it should (the cost of turning at a
     node depends on the road you arrived on). Several start states and several end nodes are allowed, each with an
@@ -410,6 +410,8 @@ def astar_turns(graph, sources, targets, weight, multiplier, turn_cost=None):
       sources: {(previous_node_or_None, node): cost already paid when starting there}
       targets: {node: cost still to pay after arriving there}
       weight(u, v, edge_dict) -> cost;  multiplier: valid lower bound on cost per metre.
+      heuristic: optional node -> lower bound of (cost to the cheapest target + that target's extra), e.g. from
+                 routing/landmarks.py. It MUST be admissible and consistent; when None the multiplier * haversine bound is used.
     Returns (nodes, total, start_state). Raises nx.NetworkXNoPath if no target is reachable.
 
     Turn costs are >= 0, so the heuristic from astar_multi (min over targets of multiplier * haversine + extra) stays
@@ -421,9 +423,12 @@ def astar_turns(graph, sources, targets, weight, multiplier, turn_cost=None):
     if not goals or not sources:
         raise nx.NetworkXNoPath("no sources or no targets")
 
-    def h(n):
-        nd = nodes[n]
-        return min(multiplier * haversine_m(nd['y'], nd['x'], gy, gx) + extra for gy, gx, extra in goals)
+    if heuristic is not None:
+        h = heuristic
+    else:
+        def h(n):
+            nd = nodes[n]
+            return min(multiplier * haversine_m(nd['y'], nd['x'], gy, gx) + extra for gy, gx, extra in goals)
 
     counter = itertools.count()
     best_g, parent, closed, heap = {}, {}, set(), []

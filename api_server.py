@@ -1,3 +1,14 @@
+import sys
+
+# The server prints status lines with symbols. When its output goes to a file or a pipe on Windows (a service, a log redirect,
+# a task runner) the default text encoding cannot represent them and printing RAISES, which stopped the server from starting at
+# all. Make printing never fail.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 import httpx
 import osmnx as ox
 import networkx as nx
@@ -7,10 +18,14 @@ from fastapi.middleware.cors import CORSMiddleware
 
 import threading
 
-from core.config import SNAP_FINAL_POLYLINE, ENABLE_QA_TOOLS, MAX_SNAP_DISTANCE_M
+from core.config import (
+    SNAP_FINAL_POLYLINE, ENABLE_QA_TOOLS, MAX_SNAP_DISTANCE_M, FREE_FLOW_SPEED_KMH,
+    TWO_WHEELER_ROAD_PENALTIES_TIME, TWO_WHEELER_ROAD_PENALTIES_HIERARCHY,
+)
 from routing.graph_manager import graph_manager
-from routing.algorithms import build_two_wheeler_penalties
-from routing.snapping import NoRoadNearby, find_snaps, plan_route, snap_to_node
+from routing.algorithms import build_two_wheeler_penalties, turn_angle_deg
+from routing.graph_qa import edge_class_group
+from routing.snapping import FAR_PIN_M, NoRoadNearby, find_snaps, nearby_junction_snaps, plan_route, snap_to_node
 from routing.edge_blacklist import edge_blacklist
 from services.external_api import (
     search_places, fetch_traffic_data, snap_and_verify_route, snap_route_to_roads, fetch_reference_route,
@@ -49,6 +64,26 @@ def _build_road_index():
         _road_index_state["building"] = False
 
 
+# Landmark bounds that make Dynamic planning several times faster (routing/landmarks.py). Built in the background after the
+# road index; until they are ready (or if they cannot be used for a request) the plain, slower heuristic is used.
+_landmark_state = {"lm": None, "building": False, "error": None}
+
+
+def _build_landmarks():
+    from routing.landmarks import Landmarks
+    _landmark_state["building"] = True
+    try:
+        print("[Landmarks] Building search landmarks in the background...")
+        lm = Landmarks.build(graph_manager.G, build_two_wheeler_penalties())
+        _landmark_state["lm"] = lm
+        print(f"[Landmarks] Ready: {len(lm.landmark_nodes)} landmarks in {lm.build_seconds:.0f}s")
+    except Exception as exc:
+        _landmark_state["error"] = f"{type(exc).__name__}: {exc}"
+        print(f"[Landmarks] Failed (Dynamic will use the slower heuristic): {_landmark_state['error']}")
+    finally:
+        _landmark_state["building"] = False
+
+
 def _snaps_for(lat: float, lng: float, label: str):
     """Candidate road points for a pin. Raises NoRoadNearby when no road is within MAX_SNAP_DISTANCE_M."""
     index = _road_index_state["index"]
@@ -57,6 +92,9 @@ def _snaps_for(lat: float, lng: float, label: str):
     snaps = find_snaps(graph_manager.G, index, lat, lng, MAX_SNAP_DISTANCE_M)
     if not snaps:
         raise NoRoadNearby(f"No road within {MAX_SNAP_DISTANCE_M:.0f} m of the {label} point. Move the pin closer to a road.")
+    if snaps[0].distance_m > FAR_PIN_M:
+        # Off the road: also offer nearby junctions, so a one-way segment cannot force a long detour (see nearby_junction_snaps).
+        snaps = snaps + nearby_junction_snaps(graph_manager.G, index, lat, lng, snaps[0].distance_m)
     return snaps
 
 
@@ -64,6 +102,7 @@ def _snaps_for(lat: float, lng: float, label: str):
 async def lifespan(app: FastAPI):
     graph_manager.load_graph()
     threading.Thread(target=_build_road_index, daemon=True).start()
+    threading.Thread(target=_build_landmarks, daemon=True).start()
     await connect_db()
     yield
     graph_manager.G.clear()
@@ -139,6 +178,7 @@ async def get_route(from_lat: float, from_lng: float, to_lat: float, to_lng: flo
 
         response = {
             "status": "success", "path": coords, "distance_km": dist_km,
+            "duration_s": plan["duration_s"],
             "origin_snap": plan["origin_snap"], "destination_snap": plan["destination_snap"],
             "maneuvers": plan["maneuvers"],
         }
@@ -169,8 +209,11 @@ async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng:
 
     congested_nodes: set = set()
     if jam_coords:
-        for lat, lng in jam_coords:
-            congested_nodes.add(ox.nearest_nodes(graph_manager.G, lng, lat))
+        # ONE batched lookup for all jam points. A call per point rebuilt the lookup over the whole city each time (about 0.7 s
+        # each), so a route with 60 jam points took 40+ s and the app gave up with "failed to fetch directions".
+        unique = sorted({(round(lat, 5), round(lng, 5)) for lat, lng in jam_coords})
+        found = ox.nearest_nodes(graph_manager.G, [lng for _, lng in unique], [lat for lat, _ in unique])
+        congested_nodes.update(int(n) for n in found)
 
     # Fetch live crowd-sourced incidents (accidents, floods, hazards) for dynamic avoidance
     incident_penalties = await db.get_active_incident_penalties()
@@ -178,7 +221,8 @@ async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng:
     penalties = build_two_wheeler_penalties()
 
     try:
-        plan_args = dict(penalties=penalties, congested_nodes=congested_nodes, incident_nodes=incident_penalties)
+        plan_args = dict(penalties=penalties, congested_nodes=congested_nodes, incident_nodes=incident_penalties,
+                         landmarks=_landmark_state["lm"])
         plan = plan_route(graph_manager.G, graph_manager, "dynamic", origins, destinations, **plan_args)
 
         # GMaps verification loop: iteratively eliminate any ghost/private roads
@@ -218,6 +262,7 @@ async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng:
             "status": "success",
             "path": coords,
             "distance_km": dist_km,
+            "duration_s": plan["duration_s"],
             "google_base_duration_mins": google_mins,
             "congested_nodes_avoided": len(congested_nodes),
             "origin_snap": plan["origin_snap"],
@@ -439,7 +484,7 @@ async def qa_road_coverage(from_lat: float, from_lng: float, to_lat: float, to_l
         plan = plan_route(
             graph_manager.G, graph_manager, "dynamic",
             _snaps_for(from_lat, from_lng, "start"), _snaps_for(to_lat, to_lng, "destination"),
-            penalties=build_two_wheeler_penalties(),
+            penalties=build_two_wheeler_penalties(), landmarks=_landmark_state["lm"],
         )
         ours = {"path": plan["coords"], "distance_km": round(plan["distance_m"] / 1000, 2)}
     except (nx.NetworkXNoPath, NoRoadNearby):
@@ -456,6 +501,60 @@ async def qa_road_coverage(from_lat: float, from_lng: float, to_lat: float, to_l
         "coverage": report,
         "ours": ours,
     }
+
+
+def _estimate_route(plan):
+    """Free-flow minutes (fitted class speeds), sharp turns, and the share of the route on each road tier."""
+    G = graph_manager.G
+    nodes = plan["nodes"]
+    seconds, tiers = 0.0, {"fast": 0.0, "arterial": 0.0, "inner": 0.0}
+    for u, v in zip(nodes, nodes[1:]):
+        e = min(G[u][v].values(), key=lambda d: float(d.get("length", 1.0)))
+        cls = edge_class_group(e.get("highway"))
+        length = float(e.get("length", 0.0))
+        seconds += length / (FREE_FLOW_SPEED_KMH.get(cls, 16.3) / 3.6)
+        tiers["fast" if cls in ("motorway", "trunk") else "arterial" if cls in ("primary", "secondary", "tertiary") else "inner"] += length
+    sharp = sum(1 for a, b, c in zip(nodes, nodes[1:], nodes[2:]) if turn_angle_deg(G, a, b, c) >= 60.0)
+    total = sum(tiers.values()) or 1.0
+    return {
+        "minutes": round((seconds + 5.0 * sharp) / 60.0, 1), "sharp_turns": sharp,
+        "pct_fast": round(100 * tiers["fast"] / total), "pct_arterial": round(100 * tiers["arterial"] / total),
+        "pct_inner": round(100 * tiers["inner"] / total),
+    }
+
+
+@app.get("/qa/compare-models")
+def qa_compare_models(from_lat: float, from_lng: float, to_lat: float, to_lng: float):
+    """
+    The same trip planned by three models, for the /compare page (no Google calls, no traffic):
+      shortest   pure distance;  hierarchy  the paper's impedance table;  time  fitted free-flow speeds (the default).
+    """
+    if not ENABLE_QA_TOOLS:
+        raise HTTPException(status_code=404, detail="QA tools are disabled (set ENABLE_QA_TOOLS=true)")
+    if _road_index_state["index"] is None:
+        raise HTTPException(status_code=503, detail=_road_index_state["error"] or "Road index is still building, try again shortly")
+    try:
+        origins = _snaps_for(from_lat, from_lng, "start")
+        destinations = _snaps_for(to_lat, to_lng, "destination")
+    except NoRoadNearby as exc:
+        return {"status": "error", "message": str(exc)}
+
+    G, results = graph_manager.G, []
+    for key, label, mode, table in (
+        ("shortest", "Shortest (distance only)", "shortest", None),
+        ("hierarchy", "Hierarchy (avoid arterials)", "dynamic", TWO_WHEELER_ROAD_PENALTIES_HIERARCHY),
+        ("time", "Time (fitted speeds) - current Dynamic", "dynamic", TWO_WHEELER_ROAD_PENALTIES_TIME),
+    ):
+        try:
+            kwargs = {"penalties": build_two_wheeler_penalties() | table, "landmarks": _landmark_state["lm"]} if table else {}
+            plan = plan_route(G, graph_manager, mode, origins, destinations, **kwargs)
+        except nx.NetworkXNoPath:
+            results.append({"key": key, "label": label, "error": "no path"})
+            continue
+        results.append({"key": key, "label": label, "path": plan["coords"],
+                        "distance_km": round(plan["distance_m"] / 1000, 2), **_estimate_route(plan)})
+    return {"status": "success", "routes": results,
+            "origin_snap": results and origins[0].summary(), "destination_snap": destinations[0].summary()}
 
 
 if __name__ == "__main__":

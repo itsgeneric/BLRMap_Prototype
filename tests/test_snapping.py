@@ -16,7 +16,7 @@ import networkx as nx
 from routing.algorithms import astar_multi
 from routing.graph_manager import GraphManager
 from routing.graph_qa import RoadIndex
-from routing.snapping import _sub_polyline, find_snaps, plan_route
+from routing.snapping import FAR_PIN_M, _sub_polyline, find_snaps, nearby_junction_snaps, plan_route
 from tests.test_astar_admissibility import SEEDS, FakeBlacklist, Scenario, path_cost
 from tests.test_graph_qa import KX, LAT0, LNG0, at, build_graph
 
@@ -204,6 +204,82 @@ class PlanRouteTests(unittest.TestCase):
                           find_snaps(G, index, pa[0], pa[1], 500), find_snaps(G, index, pb[0], pb[1], 500),
                           blacklist=FakeBlacklist())
         self.assertAlmostEqual(plan['distance_m'], 300.0, delta=1.0)
+
+
+class PlannedDurationTests(unittest.TestCase):
+    """Every route carries a planned duration: road length / free-flow speed per class, plus a delay per sharp turn."""
+
+    def plan(self, G, a, b):
+        index = RoadIndex.from_graph(G)
+        pa, pb = at(*a), at(*b)
+        return plan_route(G, manager_for(G), 'dynamic',
+                          find_snaps(G, index, pa[0], pa[1], 500), find_snaps(G, index, pb[0], pb[1], 500),
+                          blacklist=FakeBlacklist())
+
+    def test_duration_is_length_over_class_speed_plus_the_turn_delay(self):
+        from core.config import FREE_FLOW_SPEED_KMH
+        from routing.snapping import SHARP_TURN_DELAY_S
+        plan = self.plan(crossing_roads(), (100, -30), (630, 300))     # 500 m + 300 m on primary roads, one left turn
+        expected = 800.0 / (FREE_FLOW_SPEED_KMH['primary'] / 3.6) + SHARP_TURN_DELAY_S
+        self.assertAlmostEqual(plan['duration_s'], expected, delta=3.0)
+
+    def test_a_trip_on_one_road_has_no_turn_delay(self):
+        from core.config import FREE_FLOW_SPEED_KMH
+        plan = self.plan(crossing_roads(), (100, -30), (400, -30))     # 300 m straight on one road
+        self.assertAlmostEqual(plan['duration_s'], 300.0 / (FREE_FLOW_SPEED_KMH['primary'] / 3.6), delta=2.0)
+
+    def test_faster_roads_give_shorter_durations(self):
+        slow = self.plan(build_graph([((0, 0), (600, 0), 'residential', True)]), (100, -20), (500, -20))
+        fast = self.plan(build_graph([((0, 0), (600, 0), 'trunk', True)]), (100, -20), (500, -20))
+        self.assertLess(fast['duration_s'], slow['duration_s'])
+
+
+class OffRoadPinTests(unittest.TestCase):
+    """A pin off the road also gets nearby junctions as options, so a one-way segment cannot force a long detour."""
+
+    def world(self):
+        # X: one-way west->east dead end (0,0)->(500,0).  Y: two-way road down from X's west end to the destination.
+        return build_graph([
+            ((0, 0), (500, 0), 'primary', False),
+            ((0, 0), (0, -300), 'primary', True),
+        ])
+
+    def test_far_pin_gets_junction_candidates_and_near_pin_does_not(self):
+        G = self.world()
+        index = RoadIndex.from_graph(G)
+        far, near = at(100, -50), at(100, -3)
+        far_road = find_snaps(G, index, far[0], far[1], 500)
+        near_road = find_snaps(G, index, near[0], near[1], 500)
+        self.assertGreater(far_road[0].distance_m, 40.0)
+        self.assertLess(near_road[0].distance_m, FAR_PIN_M)
+        self.assertTrue(nearby_junction_snaps(G, index, far[0], far[1], far_road[0].distance_m))
+        for snap in nearby_junction_snaps(G, index, far[0], far[1], far_road[0].distance_m):
+            self.assertIsNone(snap.edge)
+            self.assertGreater(snap.access_m, 0.0)
+
+    def test_junction_candidate_rescues_a_pin_locked_onto_a_dead_end_one_way(self):
+        G = self.world()
+        index = RoadIndex.from_graph(G)
+        a, b = at(100, -50), at(10, -295)
+        road_only = find_snaps(G, index, a[0], a[1], 500)
+        destinations = find_snaps(G, index, b[0], b[1], 500)
+        with self.assertRaises(nx.NetworkXNoPath):                       # edge snapping alone: stuck on the dead end
+            plan_route(G, manager_for(G), 'shortest', road_only, destinations, blacklist=FakeBlacklist())
+        with_junctions = road_only + nearby_junction_snaps(G, index, a[0], a[1], road_only[0].distance_m)
+        plan = plan_route(G, manager_for(G), 'shortest', with_junctions, destinations, blacklist=FakeBlacklist())
+        self.assertAlmostEqual(plan['coords'][0][0], LAT0, places=6)      # starts at the junction (0, 0), on the road
+        self.assertAlmostEqual(plan['coords'][0][1], LNG0, places=6)
+        self.assertAlmostEqual(plan['distance_m'], 295.0, delta=3.0)
+
+    def test_on_road_pin_is_still_locked_to_its_direction(self):
+        G = build_graph([((0, 0), (600, 0), 'primary', False)])           # one-way west->east
+        index = RoadIndex.from_graph(G)
+        a, b = at(400, -10), at(100, -10)                                  # on the road, destination behind
+        origins = find_snaps(G, index, a[0], a[1], 500)
+        destinations = find_snaps(G, index, b[0], b[1], 500)
+        self.assertLess(origins[0].distance_m, FAR_PIN_M)
+        with self.assertRaises(nx.NetworkXNoPath):
+            plan_route(G, manager_for(G), 'shortest', origins, destinations, blacklist=FakeBlacklist())
 
 
 if __name__ == '__main__':
