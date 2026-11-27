@@ -43,7 +43,7 @@ updates.txt
 # ── OSMnx / API Cache ──
 # OSMnx caches map downloads locally to speed up restarts. This should not be tracked.
 cache/
-
+azure.txt
 # ── Databases & Logs ──
 # Ignores your SQLite DB and the Write-Ahead Logging temporary files we enabled
 *.db
