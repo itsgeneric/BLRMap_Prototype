@@ -15,6 +15,9 @@ import { fetchRoute, fetchBothRoutes, fetchActiveIncidents, reverseGeocode } fro
 import { createLatest } from '@/lib/latest';
 import { applyPinAction, PinAction } from '@/lib/pinActions';
 import { haversineMeters, pathLengthMeters } from '@/lib/geo';
+import { keepScreenOn } from '@/lib/keepAwake';
+import { buildRoute, projectOnRoute } from '@/lib/mapMatching';
+import { CONTINUE_BEYOND_M } from '@/lib/instructions';
 import { useGPS } from '@/hooks/useGPS';
 import { useNavigationEngine } from '@/hooks/useNavigationEngine';
 import { useTripEta } from '@/hooks/useTripEta';
@@ -47,13 +50,30 @@ const MapContainer = dynamic(
 );
 
 const ROUTE_DEBOUNCE_MS = 250;
+const THEME_KEY = 'blr_nav_theme';
+/** how close the rider must still be to a better route that arrives after the quick one, for it to take over */
+const UPGRADE_WITHIN_M = 40;
 
 /** Identifies what a route was calculated for, so an old route is never offered for a new choice. */
 const tripKey = (from: Point | null, to: Point | null, mode: RouteMode) =>
   from && to ? `${from.lat},${from.lng}|${to.lat},${to.lng}|${mode}` : '';
 
 export default function NavigationApp() {
-  const [theme] = useState<ThemeMode>('light');
+  const [theme, setTheme] = useState<ThemeMode>('light');
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(THEME_KEY) === 'dark') setTheme('dark');
+    } catch (e) {}
+  }, []);
+  const toggleTheme = useCallback(() => {
+    setTheme((current) => {
+      const next: ThemeMode = current === 'dark' ? 'light' : 'dark';
+      try {
+        localStorage.setItem(THEME_KEY, next);
+      } catch (e) {}
+      return next;
+    });
+  }, []);
   const [origin, setOrigin] = useState<Point | null>(null);
   const [destination, setDestination] = useState<Point | null>(null);
   const [activeInput, setActiveInput] = useState<'origin' | 'destination'>('origin');
@@ -130,6 +150,9 @@ export default function NavigationApp() {
     getCurrentLocation,
     requestCompassPermission,
   } = useGPS();
+
+  const gpsRef = useRef(realGpsPosition);
+  gpsRef.current = realGpsPosition;
 
   // Check if Origin is user's current live location
   const isOriginMyLocation = useMemo(() => {
@@ -208,6 +231,21 @@ export default function NavigationApp() {
       }
     },
   });
+
+  // The screen stays on for as long as a trip is running, and only then.
+  useEffect(() => {
+    if (!isNavigating) return;
+    void keepScreenOn(true);
+    // a browser drops its wake lock when the page is hidden: take it again on return
+    const again = () => {
+      if (typeof document !== 'undefined' && !document.hidden) void keepScreenOn(true);
+    };
+    document.addEventListener?.('visibilitychange', again);
+    return () => {
+      document.removeEventListener?.('visibilitychange', again);
+      void keepScreenOn(false);
+    };
+  }, [isNavigating]);
 
   // Remaining time, arrival time and speedometer: one model for all of them (lib/eta.ts).
   // progress is measured along the drawn line, so the total must be that line's length too
@@ -348,26 +386,47 @@ export default function NavigationApp() {
     // Use the same mode as the active route (prefer 'shortest' or 'dynamic', not 'fastest')
     const rerouteMode: RouteMode = mode === 'fastest' ? selectedRouteType : mode;
 
+    const signal = routeAbortControllerRef.current.signal;
+    const usable = (res: RouteResponse) => res.status === 'success' && !!res.path && res.path.length > 0;
+    const show = (res: RouteResponse) => {
+      // Replace active routeData with the new rerouted path.
+      // Keep origin/destination state unchanged so UI labels stay correct.
+      setRouteData(res);
+      if (rerouteMode === 'dynamic') {
+        setDynamicRouteData(res);
+      } else {
+        setShortestRouteData(res);
+      }
+    };
+
     try {
-      const res = await fetchRoute(
-        rerouteMode,
-        rerouteOrigin,
-        destination,
-        routeAbortControllerRef.current.signal
-      );
+      // A Dynamic route takes the server much longer to work out. So ask for the quick one first and ride it at once,
+      // then switch to the Dynamic route when it arrives, if the rider is still on it.
+      let shownQuick = false;
+      if (rerouteMode === 'dynamic') {
+        const quick = await fetchRoute('shortest', rerouteOrigin, destination, signal);
+        if (quick.aborted || !latestRoute.current.isCurrent(token)) return;
+        if (usable(quick)) {
+          show(quick);
+          shownQuick = true;
+          setIsRerouting(false);
+          if (voiceEnabled) voiceGuidance.speak('New route found');
+        }
+      }
+
+      const res = await fetchRoute(rerouteMode, rerouteOrigin, destination, signal);
       if (res.aborted || !latestRoute.current.isCurrent(token)) return;
 
-      if (res.status === 'success' && res.path && res.path.length > 0) {
-        // Replace active routeData with the new rerouted path.
-        // Keep origin/destination state unchanged so UI labels stay correct.
-        setRouteData(res);
-        if (rerouteMode === 'dynamic') {
-          setDynamicRouteData(res);
+      if (usable(res)) {
+        if (shownQuick) {
+          const here = gpsRef.current;
+          const off = here ? projectOnRoute(buildRoute(res.path!), here.lat, here.lng).distanceM : 0;
+          if (off <= UPGRADE_WITHIN_M) show(res);
         } else {
-          setShortestRouteData(res);
+          show(res);
+          if (voiceEnabled) voiceGuidance.speak('New route found');
         }
-        if (voiceEnabled) voiceGuidance.speak('New route found');
-      } else {
+      } else if (!shownQuick) {
         addToast('Could not reroute from your position. Stay on course.', 'warning');
       }
     } catch (err: any) {
@@ -375,9 +434,9 @@ export default function NavigationApp() {
         addToast('Rerouting failed. Check backend connection.', 'error');
       }
     } finally {
-      setIsRerouting(false);
+      if (latestRoute.current.isCurrent(token)) setIsRerouting(false);
     }
-  }, [destination, mode, selectedRouteType, addToast]);
+  }, [destination, mode, selectedRouteType, addToast, voiceEnabled]);
 
   // Keep the ref always pointing to the latest version of rerouteFromPosition
   // so the navigation engine can call it via a stable ref without stale closures
@@ -644,10 +703,17 @@ export default function NavigationApp() {
         onSelectRouteType={handleSelectRouteType}
         traveledIndex={nearestSegmentIndex}
         displayPosition={progress ? { lat: progress.displayLat, lng: progress.displayLng } : null}
+        navHeading={progress?.heading ?? null}
         routePoint={progress ? { lat: progress.routeLat, lng: progress.routeLng } : null}
         gpsPosition={realGpsPosition}
         deviceHeading={deviceHeading}
         theme={theme}
+        onToggleTheme={toggleTheme}
+        turnPoint={
+          isNavigating && currentManeuver && currentManeuver.type !== 'arrive' && distanceToManeuverMeters <= CONTINUE_BEYOND_M
+            ? { lat: currentManeuver.lat, lng: currentManeuver.lng }
+            : null
+        }
         mode={mode}
         isFollowingCamera={isFollowingCamera}
         isNavigating={isNavigating}

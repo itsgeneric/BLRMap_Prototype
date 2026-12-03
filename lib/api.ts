@@ -4,69 +4,63 @@ import { API_BASE } from './apiBase';
 import { completeRoute, comparisonMinutes } from './routeInfo';
 import { requestRoute } from './routeClient';
 import { shortPlaceName } from './pinActions';
+import { BENGALURU_BOUNDS, onlyBengaluru } from './bengaluru';
 
 // Backend address: see lib/apiBase.ts (NEXT_PUBLIC_API_BASE, set before `npm run build`).
 const getApiBase = () => API_BASE;
 
 
-/**
- * Searches places using Google Places Autocomplete (client-side)
- * or falls back to backend Nominatim / Places API.
- */
+/** Google's suggestions inside Bengaluru, with their details. */
+async function googleSuggestions(placesLib: any, input: string): Promise<SearchResult[]> {
+  const { suggestions } = await placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions({
+    input,
+    region: 'in',
+    includedRegionCodes: ['in'],
+    locationRestriction: BENGALURU_BOUNDS,
+  });
+  const results: (SearchResult | null)[] = await Promise.all(
+    (suggestions ?? []).slice(0, 5).map(async (sugg: any) => {
+      try {
+        const placePrediction = sugg.placePrediction;
+        if (!placePrediction) return null;
+        const place = placePrediction.toPlace();
+        await place.fetchFields({ fields: ['displayName', 'formattedAddress', 'location'] });
+        if (place.location) {
+          return {
+            name: place.displayName || placePrediction.mainText?.text || placePrediction.text?.text,
+            address: place.formattedAddress || placePrediction.text?.text || '',
+            lat: typeof place.location.lat === 'function' ? place.location.lat() : place.location.lat,
+            lng: typeof place.location.lng === 'function' ? place.location.lng() : place.location.lng,
+          };
+        }
+      } catch (err) {}
+      return null;
+    })
+  );
+  return results.filter((r): r is SearchResult => r !== null);
+}
+
+/** Searches places in Bengaluru only: Google Places in the app first, then the backend. */
 export async function searchPlaces(query: string, signal?: AbortSignal): Promise<SearchResult[]> {
   if (!query || query.trim().length < 2) return [];
+  const input = query.trim();
 
-  // Try Google Places JavaScript Autocomplete (New: AutocompleteSuggestion / Place Autocomplete, or fallback to AutocompleteService)
   if (typeof window !== 'undefined' && window.google?.maps?.places) {
     try {
-      // 1. Try modern AutocompleteSuggestion from Google Maps JavaScript API
       const placesLib = window.google.maps.places as any;
       if (placesLib.AutocompleteSuggestion && placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions) {
-        const request = {
-          input: query.trim(),
-          region: 'in',
-          locationBias: {
-            center: { lat: 12.9716, lng: 77.5946 },
-            radius: 50000,
-          },
-        };
-        const { suggestions } = await placesLib.AutocompleteSuggestion.fetchAutocompleteSuggestions(request);
-        if (suggestions && suggestions.length > 0) {
-          const results: (SearchResult | null)[] = await Promise.all(
-            suggestions.slice(0, 5).map(async (sugg: any) => {
-              try {
-                const placePrediction = sugg.placePrediction;
-                if (!placePrediction) return null;
-                const place = placePrediction.toPlace();
-                await place.fetchFields({ fields: ['displayName', 'formattedAddress', 'location'] });
-                if (place.location) {
-                  return {
-                    name: place.displayName || placePrediction.mainText?.text || placePrediction.text?.text,
-                    address: place.formattedAddress || placePrediction.text?.text || '',
-                    lat: typeof place.location.lat === 'function' ? place.location.lat() : place.location.lat,
-                    lng: typeof place.location.lng === 'function' ? place.location.lng() : place.location.lng,
-                  };
-                }
-              } catch (err) {}
-              return null;
-            })
-          );
-          const valid = results.filter((r): r is SearchResult => r !== null);
-          if (valid.length > 0) return valid;
-        }
+        const results = onlyBengaluru(await googleSuggestions(placesLib, input));
+        if (results.length > 0) return results;
       }
 
-      // 2. Fallback to classic AutocompleteService + Geocoder
+      // Older Places library
       if (placesLib.AutocompleteService) {
         const autoService = new placesLib.AutocompleteService();
         const geocoder = new window.google.maps.Geocoder();
 
         const predictions = await new Promise<any[]>((resolve) => {
           autoService.getPlacePredictions(
-            {
-              input: query.trim(),
-              componentRestrictions: { country: 'in' },
-            },
+            { input, componentRestrictions: { country: 'in' }, locationRestriction: BENGALURU_BOUNDS },
             (res: any, status: any) => {
               if (status === window.google.maps.places.PlacesServiceStatus.OK && res) {
                 resolve(res.slice(0, 5));
@@ -78,7 +72,7 @@ export async function searchPlaces(query: string, signal?: AbortSignal): Promise
         });
 
         if (predictions && predictions.length > 0) {
-          const results = await Promise.all(
+          const found = await Promise.all(
             predictions.map(async (pred) => {
               try {
                 const geoRes = await geocoder.geocode({ placeId: pred.place_id });
@@ -95,8 +89,8 @@ export async function searchPlaces(query: string, signal?: AbortSignal): Promise
               return null;
             })
           );
-          const valid = results.filter((r): r is SearchResult => r !== null);
-          if (valid.length > 0) return valid;
+          const results = onlyBengaluru(found.filter((r): r is NonNullable<typeof r> => r !== null));
+          if (results.length > 0) return results;
         }
       }
     } catch (e) {
@@ -117,7 +111,8 @@ export async function searchPlaces(query: string, signal?: AbortSignal): Promise
 
     if (res.ok) {
       const data = await res.json();
-      if (data.results && data.results.length > 0) return data.results;
+      // the server only leans towards Bengaluru: keep what is really inside it
+      if (data.results && data.results.length > 0) return onlyBengaluru(data.results);
     }
   } catch (err: any) {
     if (err.name === 'AbortError') return [];

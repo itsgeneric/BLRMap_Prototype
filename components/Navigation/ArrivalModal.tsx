@@ -27,7 +27,10 @@ export const ArrivalModal: React.FC<ArrivalModalProps> = ({ summary, onDone }) =
         </div>
 
         <div>
-          <h2 className="text-2xl font-black tracking-tight">You have arrived</h2>
+          <p className="text-sm font-bold uppercase tracking-wider text-emerald-600">You have arrived</p>
+          <h2 className="text-2xl font-black tracking-tight mt-1">
+            {summary.timeTakenSec < 60 ? 'Ride completed in under a minute' : `Ride completed in ${formatDuration(summary.timeTakenSec)}`}
+          </h2>
           <p className="text-sm text-slate-500 mt-1 truncate">{summary.destinationName || 'Destination'}</p>
         </div>
 

@@ -7,6 +7,9 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 
+// Most tests check the server's own times; riderTime.test.ts checks the shortening.
+process.env.NEXT_PUBLIC_RIDER_TIME_FACTOR ??= '1';
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const FRONTEND = path.resolve(here, '../../..'); // the app is at the repo root
 const ROOT_URL = pathToFileURL(FRONTEND + path.sep).href;

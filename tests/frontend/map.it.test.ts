@@ -296,6 +296,39 @@ test('a trip starts heading-up, tilted and zoomed in on the rider', () => {
   assert.ok(Math.abs(m.map.cameras.at(-1).heading - 90) < 1);
 });
 
+test('during a trip, turning the phone does not turn the map', () => {
+  const stopped = { ...GPS, speed: 0, heading: 200 };
+  const m = mount({ routePath: PATH, gpsPosition: stopped });
+  m.update({ isNavigating: true, displayPosition: { lat: north(100), lng: east(0) }, navHeading: 0, routePoint: null });
+  m.runFrames(300);
+  const settled = m.map.cameras.length;
+  for (const deviceHeading of [45, 135, 250, 315]) {
+    m.update({ deviceHeading, gpsPosition: { ...stopped, heading: deviceHeading } });
+    m.runFrames(60);
+  }
+  assert.equal(m.map.cameras.length, settled, 'the camera did not move at all');
+  assert.ok(Math.abs(((m.map.state.heading + 180) % 360) - 180) < 0.5, `faces the road, got ${m.map.state.heading}`);
+});
+
+test('before the navigation heading is known the compass still cannot swing the map', () => {
+  const m = riding();
+  m.runFrames(60);
+  m.update({ gpsPosition: { ...GPS, speed: 0 }, deviceHeading: 250 });
+  m.runFrames(120);
+  assert.ok(Math.abs(m.map.state.heading - 90) < 1, `got ${m.map.state.heading}`);
+});
+
+test('a new road direction rotates the map gradually', () => {
+  const m = mount({ routePath: PATH, gpsPosition: GPS });
+  m.update({ isNavigating: true, displayPosition: { lat: north(100), lng: east(0) }, navHeading: 0, routePoint: null });
+  m.runFrames(400);
+  m.update({ navHeading: 90 });
+  m.runFrames(15); // about a quarter of a second
+  assert.ok(m.map.state.heading > 2 && m.map.state.heading < 35, `just started, got ${m.map.state.heading}`);
+  m.runFrames(300);
+  assert.ok(Math.abs(m.map.state.heading - 90) < 1);
+});
+
 test('the compass switches to flat north-up while following, and back', () => {
   const m = riding();
   m.runFrames(80);

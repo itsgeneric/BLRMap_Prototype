@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { TurnManeuver } from '@/lib/types';
 import { maneuverTitle, formatManeuverDistance } from '@/lib/geo';
+import { CONTINUE_BEYOND_M } from '@/lib/instructions';
 import type { NavState } from '@/hooks/useNavigationEngine';
 
 interface TurnByTurnBannerProps {
@@ -32,7 +33,7 @@ interface TurnByTurnBannerProps {
 
 const ICON_CLASS = 'w-8 h-8 text-white stroke-[2.5]';
 
-function maneuverIcon(type?: TurnManeuver['type'], className = ICON_CLASS) {
+export function maneuverIcon(type?: TurnManeuver['type'], className = ICON_CLASS) {
   switch (type) {
     case 'turn_left':
       return <CornerUpLeft className={className} />;
@@ -96,38 +97,50 @@ export const TurnByTurnBanner: React.FC<TurnByTurnBannerProps> = ({
     );
   }
 
-  const title = currentManeuver ? maneuverTitle(currentManeuver) : currentRoadName ? `Continue on ${currentRoadName}` : 'Continue on the route';
+  // Nothing to do for a while: say so, and keep the far-off turn in the "Then" line.
+  const carryOn = !!currentManeuver && currentManeuver.type !== 'arrive' && distanceToManeuverMeters > CONTINUE_BEYOND_M;
+  const title = carryOn
+    ? currentRoadName
+      ? `Continue on ${currentRoadName}`
+      : 'Continue in the same direction'
+    : currentManeuver
+    ? maneuverTitle(currentManeuver)
+    : currentRoadName
+    ? `Continue on ${currentRoadName}`
+    : 'Continue in the same direction';
   const dist = currentManeuver ? formatManeuverDistance(distanceToManeuverMeters) : '';
-  const then = nextManeuver ? maneuverTitle(nextManeuver) : null;
+  const thenManeuver = carryOn ? currentManeuver : currentManeuver?.type !== 'arrive' ? nextManeuver : null;
+  const then = thenManeuver ? maneuverTitle(thenManeuver) : null;
 
   return (
     <div className="w-full max-w-lg mx-auto font-sans relative z-[1000] px-2 sm:px-0">
       <div
-        className={`text-white p-3.5 rounded-2xl shadow-2xl shadow-black/40 space-y-2 transition-colors ${
+        className={`text-white p-3.5 rounded-2xl shadow-2xl shadow-black/40 transition-colors ${
           approaching ? 'bg-[#0a6b38]' : 'bg-[#0b8043]'
         }`}
       >
         <div className="flex items-center gap-3">
-          <div className="w-14 h-14 rounded-xl bg-black/15 flex items-center justify-center shrink-0">
-            {maneuverIcon(currentManeuver?.type)}
+          {/* arrow with the distance under it */}
+          <div className="w-[72px] flex flex-col items-center shrink-0">
+            {maneuverIcon(carryOn ? 'straight' : currentManeuver?.type, 'w-11 h-11 text-white stroke-[2.75]')}
+            {dist && <div className="text-base font-black leading-none mt-1 tabular-nums">{dist}</div>}
           </div>
 
           <div className="flex-1 min-w-0">
-            {dist && <div className="text-3xl font-black tracking-tight leading-none mb-1 tabular-nums">{dist}</div>}
-            <div className="text-base font-bold text-white leading-snug line-clamp-2">{title}</div>
+            <div className="text-2xl font-black text-white leading-tight line-clamp-2">{title}</div>
           </div>
 
           {voiceButton}
         </div>
-
-        {then && currentManeuver?.type !== 'arrive' && (
-          <div className="pt-2 border-t border-white/20 flex items-center gap-2 text-sm">
-            <span className="px-2 py-0.5 rounded bg-black/25 text-[11px] uppercase font-bold tracking-wider">Then</span>
-            {maneuverIcon(nextManeuver?.type, 'w-4 h-4 text-white stroke-[2.5] shrink-0')}
-            <span className="font-semibold truncate">{then}</span>
-          </div>
-        )}
       </div>
+
+      {then && (
+        <div className="inline-flex max-w-full items-center gap-2 text-sm text-white bg-[#08632f] px-3 py-1.5 rounded-b-xl ml-2 shadow-lg">
+          <span className="font-bold">Then</span>
+          {maneuverIcon(thenManeuver?.type, 'w-5 h-5 text-white stroke-[2.5] shrink-0')}
+          <span className="font-semibold truncate">{then}</span>
+        </div>
+      )}
     </div>
   );
 };

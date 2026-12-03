@@ -366,6 +366,19 @@ test('full ride: guidance, voice, speed and arrival time, arrival, Done returns 
   assert.ok(browser.events.includes('recenter-map'));
 });
 
+test('the direction sent to the map follows the road and the ride, and holds at a stop whatever the phone reports', async () => {
+  const facing = (target: number) => Math.abs(((map().navHeading - target + 540) % 360) - 180) < 5;
+  await startTrip();
+  rideTo(40, 400, 40);
+  await until(() => map().navHeading !== null && facing(0), 'facing north along the first road');
+  rideTo(640, 800, 40);
+  await until(() => facing(90), 'facing east after the turn');
+  const held = map().navHeading;
+  for (const compass of [10, 130, 220, 300]) ride(800, { speed: 0, heading: compass, seconds: 2 });
+  await sleep(30);
+  assert.equal(map().navHeading, held);
+});
+
 test('when the drawn route is shorter than the reported distance, progress still follows the drawn route', async () => {
   routeAnswer = () => ({ body: backendBody({ distance_km: 1.8 }) }); // the line on screen is 1.2 km
   await startTrip();
@@ -546,4 +559,44 @@ test('incidents from the server reach the map, and a failed report is shown to t
 
 test('no request in these journeys left the machine', () => {
   assert.deepEqual(net.blocked, []);
+});
+
+// ------------------------------------------------------------------ screen, theme, faster Dynamic reroute
+test('the screen is kept on during a trip and released when it ends', async () => {
+  (globalThis as any).__screen = [];
+  await startTrip();
+  await sleep(20);
+  assert.deepEqual((globalThis as any).__screen, ['KeepAwake:keep']);
+  footer().onEndNavigation();
+  await until(() => !map().isNavigating, 'navigation to end');
+  await sleep(20);
+  assert.deepEqual((globalThis as any).__screen, ['KeepAwake:keep', 'KeepAwake:allow']);
+});
+
+test('the map theme switches between light and dark', async () => {
+  assert.equal(map().theme, 'light');
+  map().onToggleTheme();
+  await sleep(20);
+  assert.equal(map().theme, 'dark');
+  map().onToggleTheme();
+  await sleep(20);
+  assert.equal(map().theme, 'light');
+});
+
+test('rerouting a Dynamic ride shows the quick route first, then the Dynamic one the rider is still on', async () => {
+  const quick = [[north(150), east(-170)], [north(600), east(-170)], [north(600), east(600)]];
+  const better = [[north(150), east(-170)], [north(300), east(-170)], [north(300), east(600)], [north(600), east(600)]];
+  props('ModeSelector').onSelectMode('dynamic');
+  await startTrip();
+  ride(50);
+  ride(100);
+  backend.requests.length = 0;
+  routeAnswer = (url: URL) =>
+    url.pathname === '/route' ? { body: backendBody({ path: quick }) } : { body: backendBody({ path: better }), delayMs: 600 };
+  leaveRoute();
+  await until(() => routeShown()?.length === quick.length, 'the quick route');
+  assert.equal(backend.routeRequests()[0].path, '/route');
+  await until(() => routeShown()?.length === better.length, 'the Dynamic route');
+  assert.equal(spoken().filter((s) => s === 'New route found').length, 1);
+  assert.equal(map().isNavigating, true);
 });

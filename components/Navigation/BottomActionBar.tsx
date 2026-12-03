@@ -3,7 +3,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Navigation, Eye, List, ChevronUp, ChevronDown, Check, Zap, ArrowRight } from 'lucide-react';
 import { RouteResponse, RouteMode } from '@/lib/types';
-import { cleanManeuverText, formatDistance } from '@/lib/geo';
+import { formatDistance, maneuverTitle } from '@/lib/geo';
+import { maneuverIcon } from './TurnByTurnBanner';
 import { routeMinutes } from '@/lib/eta';
 
 interface BottomActionBarProps {
@@ -197,11 +198,10 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                 <span className="text-xs sm:text-sm font-bold text-slate-300 font-mono">
                   ({distanceKm.toFixed(1)} km)
                 </span>
-                {routeData.google_base_duration_mins && (
-                  <span className="text-[9px] sm:text-[11px] font-bold text-pink-400 bg-pink-500/10 px-1.5 py-0.5 rounded-md border border-pink-500/20">
-                    Live Traffic
-                  </span>
-                )}
+                {/* the number is an estimate, not Google's live time */}
+                <span className="text-[9px] sm:text-[11px] font-bold text-slate-400 bg-slate-500/10 px-1.5 py-0.5 rounded-md border border-slate-500/20">
+                  Estimate
+                </span>
               </div>
               <div className="text-[11px] sm:text-xs text-slate-400 font-medium mt-0.5 flex items-center gap-1.5 truncate">
                 <span className="capitalize text-slate-200 font-semibold">
@@ -243,11 +243,9 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                 className="flex items-center justify-between gap-2 text-xs py-1.5 border-b border-slate-800/40 last:border-0"
               >
                 <div className="flex items-center gap-2 min-w-0">
-                  <span className="font-mono text-slate-500 text-[10px] w-4 text-right shrink-0 font-bold">
-                    {idx + 1}.
-                  </span>
+                  {maneuverIcon(m.type, 'w-4 h-4 text-sky-400 stroke-[2.5] shrink-0')}
                   <div className="text-slate-200 font-bold truncate text-[11px] sm:text-xs">
-                    {cleanManeuverText(m)}
+                    {maneuverTitle(m)}
                   </div>
                 </div>
                 <span className="font-mono text-sky-400 text-[10px] sm:text-[11px] shrink-0 font-bold">

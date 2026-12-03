@@ -53,6 +53,17 @@ export class VoicePlanner {
 
   reset(): void {
     this.seen.clear();
+    this.carriedOn.clear();
+  }
+
+  private carriedOn = new Set<string>();
+
+  /** Once per maneuver, when it is still far away: tell the rider to carry on. */
+  carryOn(key: string, distanceM: number): VoiceCue | null {
+    if (this.carriedOn.has(key)) return null;
+    this.carriedOn.add(key);
+    if (distanceM < 800) return null;
+    return { stage: 'prepare', urgent: false, text: `Continue in the same direction for ${formatSpokenDistance(distanceM)}` };
   }
 
   /** `key` must be unique per maneuver of the current route, e.g. `${routeId}:${maneuverIndex}`. */

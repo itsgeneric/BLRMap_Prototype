@@ -12,6 +12,7 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        registerPlugin(KeepAwakePlugin.class); // keeps the screen on during a trip
         super.onCreate(savedInstanceState);
 
         // Prompt user for Location permission the moment the app opens

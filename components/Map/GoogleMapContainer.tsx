@@ -1,6 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { Sun, Moon } from 'lucide-react';
+import { turnArrowPath } from '@/lib/instructions';
 import {
   APIProvider,
   Map as GMap,
@@ -11,6 +13,7 @@ import {
   RenderingType,
   useAdvancedMarkerRef,
 } from '@vis.gl/react-google-maps';
+import { easeHeading } from '@/lib/heading';
 import { Loader2 } from 'lucide-react';
 import { LatLng as LatLngType, Point, GPSPosition, RouteMode, RoadIncident } from '@/lib/types';
 import { darkMapStyle, lightMapStyle } from './googleMapStyles';
@@ -34,6 +37,8 @@ export interface MapContainerProps {
   activeIncidents?: RoadIncident[];
   /** while navigating: where to draw the rider (on the road when genuinely on the route), from the navigation engine */
   displayPosition?: { lat: number; lng: number } | null;
+  /** while navigating: the direction to face, from the road and the movement (lib/heading.ts) */
+  navHeading?: number | null;
   /** the closest point on the route to the rider: the route line is split exactly here */
   routePoint?: { lat: number; lng: number } | null;
   /** a place dropped by press-and-hold (shown as an orange pin until the card is closed) */
@@ -45,6 +50,10 @@ export interface MapContainerProps {
   onMapClick?: (latlng: [number, number]) => void;
   onRecenter?: () => void;
   onCameraUnlink?: () => void;
+  /** switches the light and dark map */
+  onToggleTheme?: () => void;
+  /** while navigating, the turn coming up: drawn as an arrow on the route */
+  turnPoint?: { lat: number; lng: number } | null;
 }
 
 // The project's styled Map ID (Google Cloud Console > Map Management): a vector map whose style has no 3D buildings, so the camera can
@@ -283,6 +292,9 @@ function GoogleMapInner({
   isNavigating = false,
   activeIncidents = [],
   displayPosition = null,
+  navHeading = null,
+  onToggleTheme,
+  turnPoint = null,
   routePoint = null,
   droppedPin = null,
   onLongPress,
@@ -448,6 +460,7 @@ function GoogleMapInner({
     let raf = 0;
     let alive = true;
     const last = { lat: NaN, lng: NaN, h: NaN, tilt: NaN };
+    let frameAt: number | null = null;
 
     const tick = (now: number) => {
       if (!alive) return;
@@ -457,8 +470,8 @@ function GoogleMapInner({
         const k = Math.min(1, (now - a.t0) / 1000); // one GPS fix per second: glide linearly to the next one
         a.lat = a.fromLat + (a.toLat - a.fromLat) * k;
         a.lng = a.fromLng + (a.toLng - a.fromLng) * k;
-        const dh = ((a.hTarget - a.h + 540) % 360) - 180;
-        a.h = (a.h + dh * 0.15 + 360) % 360;
+        a.h = easeHeading(a.h, a.hTarget, frameAt === null ? 1 / 60 : (now - frameAt) / 1000);
+        frameAt = now;
 
         if (L.marker) L.marker.position = { lat: a.lat, lng: a.lng };
         const mapHeadingNow = map.getHeading() ?? 0;
@@ -638,6 +651,27 @@ function GoogleMapInner({
       if (clickListener) google.maps.event.removeListener(clickListener);
     };
   }, [map, traveledCoords, remainingCoords, fullConnectedAlternatePath, selectedRouteType, isNavigating, onSelectRouteType]);
+
+  // The coming turn, drawn as a white arrow on the route, as Google Maps does.
+  const turnLat = turnPoint?.lat;
+  const turnLng = turnPoint?.lng;
+  useEffect(() => {
+    if (!map || !isNavigating || turnLat === undefined || turnLng === undefined) return;
+    const shape = turnArrowPath(fullConnectedPath, turnLat, turnLng);
+    if (shape.length < 2) return;
+    const head = google.maps.SymbolPath?.FORWARD_CLOSED_ARROW;
+    const line = new google.maps.Polyline({
+      path: shape.map(([lat, lng]) => ({ lat, lng })),
+      strokeColor: '#FFFFFF',
+      strokeOpacity: 1,
+      strokeWeight: 5,
+      zIndex: 30,
+      clickable: false,
+      icons: head === undefined ? [] : [{ icon: { path: head, scale: 3.5, fillColor: '#FFFFFF', fillOpacity: 1 }, offset: '100%' }],
+      map,
+    });
+    return () => line.setMap(null);
+  }, [map, isNavigating, fullConnectedPath, turnLat, turnLng]);
 
   // Clean up polylines on unmount
   useEffect(() => {
@@ -886,9 +920,12 @@ function GoogleMapInner({
 
   const riderCoord = gpsPosition?.lat && gpsPosition?.lng ? gpsPosition : null;
   const isMoving = gpsPosition?.speed !== null && gpsPosition?.speed !== undefined && gpsPosition.speed > 1.5;
-  const riderHeading = (isMoving && gpsPosition?.heading !== null && gpsPosition?.heading !== undefined)
+  // Browsing: the rider's arrow may follow the phone's compass (the map itself stays still).
+  const browsingHeading = (isMoving && gpsPosition?.heading !== null && gpsPosition?.heading !== undefined)
     ? gpsPosition.heading
     : (deviceHeading || gpsPosition?.heading || 0);
+  // Navigating: only the navigation heading. Until it is known the camera keeps the direction it has.
+  const riderHeading = isNavigating ? navHeading ?? anim.current?.hTarget ?? browsingHeading : browsingHeading;
 
   // Where the marker should be: the engine's road-aligned position while navigating, the raw GPS fix otherwise.
   const target = isNavigating && displayPosition ? displayPosition : riderCoord ? { lat: riderCoord.lat, lng: riderCoord.lng } : null;
@@ -1014,6 +1051,22 @@ function GoogleMapInner({
         onMouseDown={(e) => e.stopPropagation()}
         onTouchStart={(e) => e.stopPropagation()}
       >
+        {/* ── Light / dark map ── */}
+        {onToggleTheme && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleTheme();
+            }}
+            title={theme === 'dark' ? 'Switch to light map' : 'Switch to dark map'}
+            aria-label={theme === 'dark' ? 'Switch to light map' : 'Switch to dark map'}
+            className="w-11 h-11 sm:w-10 sm:h-10 bg-[#0f172a] hover:bg-slate-800 active:scale-90 border border-slate-700/80 rounded-full shadow-2xl flex items-center justify-center cursor-pointer"
+          >
+            {theme === 'dark' ? <Sun className="w-5 h-5 text-amber-400" /> : <Moon className="w-5 h-5 text-sky-400" />}
+          </button>
+        )}
+
         {/* ── Compass "N" Button — always visible ── */}
         {(isNavigating || Math.abs(mapHeading) >= 1) && (
           <CompassButton mapHeading={mapHeading} compassMode={compassMode} onToggle={handleCompassToggle} />
@@ -1057,13 +1110,21 @@ export const GoogleMapContainer: React.FC<MapContainerProps> = (props) => {
     lat: 12.9716,
     lng: 77.5946,
   });
+  // Google only applies a light/dark colour scheme when the map is created, so switching creates it again, where it was.
+  const scheme = props.theme === 'dark' ? 'DARK' : 'LIGHT';
+  const camera = useRef<{ center: { lat: number; lng: number }; zoom: number }>({ center: defaultCenter, zoom: 13 });
 
   return (
     <div className="h-full w-full relative z-0 touch-action-manipulation select-none overflow-hidden bg-slate-950">
       <APIProvider apiKey={GOOGLE_MAPS_API_KEY} libraries={['places', 'geometry', 'routes', 'marker']}>
         <GMap
-          defaultCenter={defaultCenter}
-          defaultZoom={13}
+          key={scheme}
+          colorScheme={scheme}
+          defaultCenter={camera.current.center}
+          defaultZoom={camera.current.zoom}
+          onCameraChanged={(e: { detail: { center: { lat: number; lng: number }; zoom: number } }) => {
+            camera.current = { center: e.detail.center, zoom: e.detail.zoom };
+          }}
           mapId={MAP_ID}
           renderingType={RenderingType.VECTOR}
           clickableIcons={false}

@@ -6,10 +6,13 @@
  *  - Travel time: the app's ORIGINAL formulas, unchanged, applied here once. The route cards, the "Fastest" choice and the
  *    arrival time all read the result, so they cannot disagree.
  *  - Turn instructions: estimated from the shape of the route (lib/deriveManeuvers.ts). They have no street names.
- * Anything a server does send is kept as it is.
+ * What the server sends is kept, with two exceptions: its travel time is shortened to rider time, and turns that the drawn
+ * line does not show are removed.
  */
 import type { RouteResponse } from './types';
 import { deriveManeuvers } from './deriveManeuvers';
+import { refineManeuvers } from './instructions';
+import { riderSeconds } from './riderTime';
 
 /** The original speeds, km/h */
 export const SINGLE_ROUTE_KMH = 24;
@@ -53,8 +56,10 @@ export function completeRoute(res: RouteResponse): RouteResponse {
   const hasTurns = !!res.maneuvers && res.maneuvers.length > 1;
   return {
     ...res,
-    duration_s: res.duration_s ?? singleRouteMinutes(res) * 60,
+    // the server's time is shortened to two-wheeler riding (lib/riderTime.ts); the app's own fallback already is
+    duration_s: res.duration_s != null ? riderSeconds(res.duration_s, res.distance_km) : singleRouteMinutes(res) * 60,
     time_from_app: res.duration_s == null,
-    maneuvers: hasTurns ? res.maneuvers : deriveManeuvers(res.path),
+    // turns checked against the drawn line, so a bend is not announced as a turn (lib/instructions.ts)
+    maneuvers: hasTurns ? refineManeuvers(res.maneuvers!, res.path) : deriveManeuvers(res.path),
   };
 }
