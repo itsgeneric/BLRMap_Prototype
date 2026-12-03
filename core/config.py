@@ -105,6 +105,39 @@ GRAPH_CLEANUP_VERSION = "6:permissive-is-access-only"
 MAX_DETOUR_RATIO = float(os.getenv("MAX_DETOUR_RATIO", "1.15"))
 DETOUR_SLACK_M = float(os.getenv("DETOUR_SLACK_M", "300"))
 PREFERENCE_LEVELS = (1.0, 0.6, 0.3, 0.0)   # inner-road preference, strongest first
+# Every detour must pay for itself (routing/corridor.py): a section that differs from the quickest sensible route is kept
+# only if it takes at most this much longer. Lower = stays on the quick road more; higher = takes more inner roads.
+# Strict when the quick road is a HIGHWAY (do not leave a flowing highway just to come back to it) ...
+HIGHWAY_EXTRA_TIME_RATIO = float(os.getenv("HIGHWAY_EXTRA_TIME_RATIO", "0.10"))
+HIGHWAY_EXTRA_TIME_S = float(os.getenv("HIGHWAY_EXTRA_TIME_S", "30"))
+# ... lenient for every other road, so inner roads are still preferred over ordinary main roads.
+ROAD_EXTRA_TIME_RATIO = float(os.getenv("ROAD_EXTRA_TIME_RATIO", "0.40"))
+ROAD_EXTRA_TIME_S = float(os.getenv("ROAD_EXTRA_TIME_S", "60"))
+
+# ------------------------------------------------------------------ choosing by TIME (routing/timing.py)
+# Ask Google for its live-traffic time along each of OUR candidate routes. Paid Routes API calls: up to 3 per Dynamic
+# route and 1 per Shortest route, on top of the traffic call. false = use our own estimate only.
+ENABLE_GOOGLE_ETA = os.getenv("ENABLE_GOOGLE_ETA", "true").strip().lower() in ("1", "true", "yes", "on")
+ETA_VIA_POINTS = 25                    # points that make Google follow our route (the API's maximum)
+ETA_MAX_DISTANCE_MISMATCH = 0.08       # Google's distance may differ this much, or it did not follow our route: ignored
+# RIDER TIME. Google's two-wheeler time (and our estimate, which is scaled to it) came out longer than real rides, so
+# every time SHOWN is multiplied by this: 0.8 = 20% shorter. It is applied after the route is chosen, so it never changes
+# the route, and to Google's own route as well, so it cannot make ours look faster than Google's.
+# 0.8 is a starting value, NOT measured. Tune it from real rides: new = current * (actual minutes / minutes shown).
+# 1.0 shows the unadjusted times.
+RIDER_TIME_FACTOR = min(1.5, max(0.5, float(os.getenv("RIDER_TIME_FACTOR", "0.8"))))
+# A longer route replaces a shorter one only if it saves at least all three:
+MIN_TIME_SAVING_S = float(os.getenv("MIN_TIME_SAVING_S", "60"))
+MIN_TIME_SAVING_RATIO = float(os.getenv("MIN_TIME_SAVING_RATIO", "0.03"))
+SAVING_PER_EXTRA_KM_S = float(os.getenv("SAVING_PER_EXTRA_KM_S", "45"))
+# ... and it may never be longer than this, whatever time it claims to save.
+FASTER_MAX_LENGTH_RATIO = 1.30
+FASTER_MAX_EXTRA_M = 500.0
+CALIBRATION_RANGE = (0.5, 2.0)         # bounds on "Google's traffic time / our estimate"
+# The map data records no two-wheeler bans or tolls, and our expressway speed is optimistic. So a candidate that rides
+# this much more motorway than the inner-road one is chosen only on Google's own two-wheeler time for it.
+UNPROVEN_EXPRESSWAY_M = 500.0
+
 # Cost of a metre of jammed road. It was 25, which made a 300 m queue "worth" avoiding by 7 km. A two-wheeler filters
 # through traffic: at 2.0 it goes round only when the other way is less than twice the length of the jam.
 JAM_COST_MULTIPLIER = float(os.getenv("JAM_COST_MULTIPLIER", "2.0"))

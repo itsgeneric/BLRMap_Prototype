@@ -183,6 +183,37 @@ test('the panel renders nothing without a route', () => {
   assert.equal(panel({ routeData: null }).result(), null);
 });
 
+const timed = (extra: object) => ({ ...route(), duration_s: 1500, ...extra });
+
+test('the panel claims "Live traffic" only for a Google time, and compares it with Google honestly', () => {
+  const text = textOf(panel({ routeData: timed({ time_source: 'google_traffic', google_route_duration_s: 1860 }) }).result());
+  assert.match(text, /25 min/);
+  assert.match(text, /Live traffic/);
+  assert.match(text, /6 min faster than Google's route/);
+  const slower = textOf(panel({ routeData: timed({ time_source: 'google_traffic', google_route_duration_s: 1200 }) }).result());
+  assert.match(slower, /25 min/);
+  assert.doesNotMatch(slower, /faster|Google's route/);
+});
+
+test('an estimate is labelled as one, even when Google\'s own time arrived with it', () => {
+  const text = textOf(panel({
+    routeData: timed({ time_source: 'estimate_traffic_adjusted', google_route_duration_s: 1860, google_base_duration_mins: 31 }),
+  }).result());
+  assert.match(text, /Estimate/);
+  assert.doesNotMatch(text, /Live traffic/i);
+  assert.doesNotMatch(text, /faster/);
+});
+
+test('comparison cards from two different clocks do not claim a saving', () => {
+  const shortestRouteData = timed({ time_source: 'google_traffic', duration_s: 900 });
+  const dynamicRouteData = timed({ time_source: 'estimate', duration_s: 600 });
+  const text = textOf(panel({ mode: 'fastest', routeData: dynamicRouteData, shortestRouteData, dynamicRouteData }).result());
+  assert.match(text, /Times can't be compared/);
+  assert.doesNotMatch(text, /saves/);
+  assert.match(text, /Direct · Live traffic/);
+  assert.match(text, /2-wheeler · Estimate/);
+});
+
 // ------------------------------------------------------------------ incident report
 function report(t: any, extra: object = {}) {
   t.mock.timers.enable({ apis: ['setInterval'] });

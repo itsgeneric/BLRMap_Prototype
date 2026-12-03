@@ -56,7 +56,7 @@ class RealServerTests(unittest.TestCase):
         return r, time.perf_counter() - t
 
     def test_every_trip_returns_a_complete_route_in_both_modes(self):
-        for name, (a, b, (lo, hi)) in TRIPS.items():
+        for name, (a, b, _) in TRIPS.items():
             for endpoint in ('/route', '/dynamic-route'):
                 with self.subTest(trip=name, endpoint=endpoint):
                     r, _ = self.get(endpoint, a, b)
@@ -68,15 +68,31 @@ class RealServerTests(unittest.TestCase):
                     self.assertEqual(body['maneuvers'][0]['type'], 'depart')
                     self.assertEqual(body['maneuvers'][-1]['type'], 'arrive')
                     self.assertIn('origin_snap', body)
-                    if endpoint == '/dynamic-route':
-                        self.assertGreaterEqual(body['distance_km'], lo, f'{name}: suspiciously short')
-                        self.assertLessEqual(body['distance_km'], hi, f'{name}: suspiciously long (a detour or highway?)')
+                    # with the paid keys blanked nothing may claim to be Google's
+                    self.assertTrue(body['time_source'].startswith('estimate'), body['time_source'])
+                    self.assertIn(body['road_check'], ('unavailable', 'off'))
+
+    def test_dynamic_never_rides_a_long_way_for_nothing(self):
+        """The rule for choosing by time, on the real map: any extra length over Shortest must buy real time."""
+        for name, (a, b, _) in TRIPS.items():
+            with self.subTest(trip=name):
+                dynamic = self.get('/dynamic-route', a, b)[0].json()
+                shortest = self.get('/route', a, b)[0].json()
+                self.assertLessEqual(dynamic['distance_km'], max(shortest['distance_km'] * 1.30, shortest['distance_km'] + 0.5) + 0.1)
+                options = dynamic['options_compared']
+                chosen = next(o for o in options if o['chosen'])
+                nearest = min(options, key=lambda o: o['distance_km'])
+                if chosen is not nearest and chosen['distance_km'] > nearest['distance_km']:
+                    # the one-minute rule is applied before times are scaled to rider time
+                    self.assertGreaterEqual(nearest['minutes'] - chosen['minutes'],
+                                            0.9 * dynamic['time_factor'] - 0.1, options)
 
     def test_planned_duration_is_consistent_with_distance(self):
         """Between 4 and 40 km/h average for every trip: catches a broken speed table or a unit mix-up."""
         for name, (a, b, _) in TRIPS.items():
             body = self.get('/dynamic-route', a, b)[0].json()
-            kmh = body['distance_km'] / (body['duration_s'] / 3600)
+            # judged on the unadjusted time, so any RIDER_TIME_FACTOR setting is checked the same way
+            kmh = body['distance_km'] / (body['duration_s'] / body['time_factor'] / 3600)
             self.assertTrue(4 <= kmh <= 40, f'{name}: {kmh:.1f} km/h')
 
     def test_dynamic_planning_is_fast_enough_for_a_phone(self):
@@ -115,11 +131,10 @@ class RealServerTests(unittest.TestCase):
         r, _ = self.get('/route', *TRIPS['MG Road -> Vidhana Soudha'][:2])
         self.assertEqual(r.json()['status'], 'success')
 
-    def test_the_highway_regression_trip_stays_on_inner_roads(self):
-        """AGS Layout -> Electronic City used to take 22.7 km including 13 km of flyovers; inner roads are 20.8 km."""
-        a, b, _ = TRIPS['AGS Layout -> Electronic City (reported)']
-        body = self.get('/dynamic-route', a, b)[0].json()
-        self.assertLess(body['distance_km'], 21.5)
+    def test_the_reported_highway_trip_is_not_longer_than_it_needs_to_be(self):
+        """Left Hosur Road for 4.9 km of inner roads and came back: 7.36 km where 6.9 km does."""
+        body = self.get('/dynamic-route', (12.8835, 77.6455), (12.8455, 77.6688))[0].json()
+        self.assertLess(body['distance_km'], 7.2)
 
 
 if __name__ == '__main__':

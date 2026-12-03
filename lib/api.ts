@@ -2,6 +2,7 @@ import { Point, RouteMode, RouteResponse, SearchResult, IncidentType, RoadIncide
 
 import { API_BASE } from './apiBase';
 import { completeRoute, comparisonMinutes } from './routeInfo';
+import { comparableTimes } from './timeInfo';
 import { requestRoute } from './routeClient';
 import { shortPlaceName } from './pinActions';
 
@@ -192,10 +193,13 @@ export async function fetchBothRoutes(
   const shortestEstMins = minutes(shortest);
   const dynamicEstMins = minutes(dynamic);
 
+  // A Google live time and our own estimate are different clocks: then neither is called faster, and the shorter
+  // route is offered first.
+  const sameClock = !shortest || !dynamic || comparableTimes(shortest, dynamic);
   const fastestChoice: 'shortest' | 'dynamic' =
-    dynamicEstMins < shortestEstMins && dynamic ? 'dynamic' : 'shortest';
+    dynamic && (!shortest || (sameClock && dynamicEstMins < shortestEstMins)) ? 'dynamic' : 'shortest';
 
-  const timeDiffMins = Math.abs(shortestEstMins - dynamicEstMins);
+  const timeDiffMins = sameClock ? Math.abs(shortestEstMins - dynamicEstMins) : 0;
 
   return {
     shortest,

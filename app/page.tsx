@@ -644,6 +644,7 @@ export default function NavigationApp() {
         onSelectRouteType={handleSelectRouteType}
         traveledIndex={nearestSegmentIndex}
         displayPosition={progress ? { lat: progress.displayLat, lng: progress.displayLng } : null}
+        navHeading={progress?.heading ?? null}
         routePoint={progress ? { lat: progress.routeLat, lng: progress.routeLng } : null}
         gpsPosition={realGpsPosition}
         deviceHeading={deviceHeading}

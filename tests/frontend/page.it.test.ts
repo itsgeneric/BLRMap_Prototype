@@ -366,6 +366,19 @@ test('full ride: guidance, voice, speed and arrival time, arrival, Done returns 
   assert.ok(browser.events.includes('recenter-map'));
 });
 
+test('the direction sent to the map follows the road and the ride, and holds at a stop whatever the phone reports', async () => {
+  const facing = (target: number) => Math.abs(((map().navHeading - target + 540) % 360) - 180) < 5;
+  await startTrip();
+  rideTo(40, 400, 40);
+  await until(() => map().navHeading !== null && facing(0), 'facing north along the first road');
+  rideTo(640, 800, 40);
+  await until(() => facing(90), 'facing east after the turn');
+  const held = map().navHeading;
+  for (const compass of [10, 130, 220, 300]) ride(800, { speed: 0, heading: compass, seconds: 2 });
+  await sleep(30);
+  assert.equal(map().navHeading, held);
+});
+
 test('when the drawn route is shorter than the reported distance, progress still follows the drawn route', async () => {
   routeAnswer = () => ({ body: backendBody({ distance_km: 1.8 }) }); // the line on screen is 1.2 km
   await startTrip();
@@ -510,6 +523,20 @@ test("a destination with no road beside it: the rider is told the route ends whe
   assert.deepEqual(toasts().map((t) => t.text), [
     'No road goes right to your destination. The route ends where Google Maps approaches it, about 162 m away.',
   ]);
+});
+
+test("the ride starts from the time shown on the panel: Google's live time for our route", async () => {
+  routeAnswer = () => ({
+    body: backendBody({ duration_s: 130, time_source: 'google_traffic', google_route_duration_s: 400 }),
+  });
+  await chooseTrip();
+  assert.equal(panel().routeData.duration_s, 130);
+  assert.equal(panel().routeData.time_source, 'google_traffic');
+  panel().onStartNavigation();
+  await until(() => map().isNavigating, 'start');
+  await sleep(20);
+  assert.ok(Math.abs(footer().remainingSeconds - 130) < 5, `got ${footer().remainingSeconds}`);
+  assert.ok(Math.abs(footer().arrivalMs - Date.now() - 130000) < 5000);
 });
 
 // ------------------------------------------------------------------ voice and incidents

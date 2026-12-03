@@ -11,6 +11,7 @@ import {
   RenderingType,
   useAdvancedMarkerRef,
 } from '@vis.gl/react-google-maps';
+import { easeHeading } from '@/lib/heading';
 import { Loader2 } from 'lucide-react';
 import { LatLng as LatLngType, Point, GPSPosition, RouteMode, RoadIncident } from '@/lib/types';
 import { darkMapStyle, lightMapStyle } from './googleMapStyles';
@@ -34,6 +35,8 @@ export interface MapContainerProps {
   activeIncidents?: RoadIncident[];
   /** while navigating: where to draw the rider (on the road when genuinely on the route), from the navigation engine */
   displayPosition?: { lat: number; lng: number } | null;
+  /** while navigating: the direction to face, from the road and the movement (lib/heading.ts) */
+  navHeading?: number | null;
   /** the closest point on the route to the rider: the route line is split exactly here */
   routePoint?: { lat: number; lng: number } | null;
   /** a place dropped by press-and-hold (shown as an orange pin until the card is closed) */
@@ -283,6 +286,7 @@ function GoogleMapInner({
   isNavigating = false,
   activeIncidents = [],
   displayPosition = null,
+  navHeading = null,
   routePoint = null,
   droppedPin = null,
   onLongPress,
@@ -448,6 +452,7 @@ function GoogleMapInner({
     let raf = 0;
     let alive = true;
     const last = { lat: NaN, lng: NaN, h: NaN, tilt: NaN };
+    let frameAt: number | null = null;
 
     const tick = (now: number) => {
       if (!alive) return;
@@ -457,8 +462,8 @@ function GoogleMapInner({
         const k = Math.min(1, (now - a.t0) / 1000); // one GPS fix per second: glide linearly to the next one
         a.lat = a.fromLat + (a.toLat - a.fromLat) * k;
         a.lng = a.fromLng + (a.toLng - a.fromLng) * k;
-        const dh = ((a.hTarget - a.h + 540) % 360) - 180;
-        a.h = (a.h + dh * 0.15 + 360) % 360;
+        a.h = easeHeading(a.h, a.hTarget, frameAt === null ? 1 / 60 : (now - frameAt) / 1000);
+        frameAt = now;
 
         if (L.marker) L.marker.position = { lat: a.lat, lng: a.lng };
         const mapHeadingNow = map.getHeading() ?? 0;
@@ -886,9 +891,12 @@ function GoogleMapInner({
 
   const riderCoord = gpsPosition?.lat && gpsPosition?.lng ? gpsPosition : null;
   const isMoving = gpsPosition?.speed !== null && gpsPosition?.speed !== undefined && gpsPosition.speed > 1.5;
-  const riderHeading = (isMoving && gpsPosition?.heading !== null && gpsPosition?.heading !== undefined)
+  // Browsing: the rider's arrow may follow the phone's compass (the map itself stays still).
+  const browsingHeading = (isMoving && gpsPosition?.heading !== null && gpsPosition?.heading !== undefined)
     ? gpsPosition.heading
     : (deviceHeading || gpsPosition?.heading || 0);
+  // Navigating: only the navigation heading. Until it is known the camera keeps the direction it has.
+  const riderHeading = isNavigating ? navHeading ?? anim.current?.hTarget ?? browsingHeading : browsingHeading;
 
   // Where the marker should be: the engine's road-aligned position while navigating, the raw GPS fix otherwise.
   const target = isNavigating && displayPosition ? displayPosition : riderCoord ? { lat: riderCoord.lat, lng: riderCoord.lng } : null;

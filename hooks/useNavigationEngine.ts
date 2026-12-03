@@ -6,6 +6,7 @@ import { haversineMeters } from '@/lib/geo';
 import { GpsFilter, RouteMatcher, projectOnRoute } from '@/lib/mapMatching';
 import { mapManeuvers, upcoming, ManeuverAlong } from '@/lib/navProgress';
 import { VoicePlanner } from '@/lib/voicePlan';
+import { NavHeading } from '@/lib/heading';
 import { deriveManeuvers } from '@/lib/deriveManeuvers';
 import { voiceGuidance } from '@/lib/speech';
 
@@ -28,6 +29,7 @@ export interface NavProgress {
   alongM: number;
   remainingM: number;
   offRouteM: number; // measured from the UNSNAPPED filtered position
+  heading: number | null; // which way the map should face: from the road and the movement, never the compass
   snapped: boolean;
   maneuver: TurnManeuver | null; // the next turn ahead
   nextManeuver: TurnManeuver | null; // the one after it
@@ -67,6 +69,7 @@ export function useNavigationEngine({
   const maneuversRef = useRef<ManeuverAlong[]>([]);
   const maneuverIdxRef = useRef(0);
   const plannerRef = useRef(new VoicePlanner());
+  const headingRef = useRef(new NavHeading());
   const routeIdRef = useRef(0);
   const offRouteSinceRef = useRef<number | null>(null);
   const lastRerouteRef = useRef(0);
@@ -192,7 +195,18 @@ export function useNavigationEngine({
       if (cue) voiceGuidance.speak(cue.text, cue.urgent);
     }
 
+    const mapHeading = headingRef.current.update({
+      route: matcher.route,
+      alongM: m.alongM,
+      snapped: m.snapped,
+      lat: f.lat,
+      lng: f.lng,
+      speedMps: speed,
+      accuracy: f.accuracy,
+    });
+
     setProgress({
+      heading: mapHeading,
       displayLat: m.displayLat,
       displayLng: m.displayLng,
       routeLat: m.projLat,
@@ -211,6 +225,7 @@ export function useNavigationEngine({
 
   const startNavigation = useCallback(() => {
     filterRef.current = new GpsFilter();
+    headingRef.current.reset();
     plannerRef.current.reset();
     maneuverIdxRef.current = 0;
     offRouteSinceRef.current = null;

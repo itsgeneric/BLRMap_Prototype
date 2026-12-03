@@ -52,7 +52,12 @@ const backend = http.createServer((req, res) => {
   if (failRoutes) {
     return send(500, { message: 'The routing server could not finish this request because the road network is still loading. Please try again in a minute.' });
   }
-  send(200, { status: 'success', journey_id: 'j1', path: ROUTE, distance_km: url.pathname === '/dynamic-route' ? 7 : 6 });
+  // like the real backend: a Google-timed route, with Google's own route time to compare against
+  const dynamic = url.pathname === '/dynamic-route';
+  send(200, {
+    status: 'success', journey_id: 'j1', path: ROUTE, distance_km: dynamic ? 7 : 6,
+    duration_s: dynamic ? 900 : 960, time_source: 'google_traffic', google_route_duration_s: dynamic ? 1260 : undefined,
+  });
 });
 
 // ------------------------------------------------------------------ a very small DevTools client
@@ -255,6 +260,9 @@ async function journey(browser, width, height) {
   await tap('^\\s*Steps');
   await check('4-route-steps');
   await tap('^\\s*Hide');
+  await tap('Dynamic');
+  await waitFor(hasText("faster than Google's route"), 'the Dynamic panel with the Google comparison');
+  await check('4b-dynamic-vs-google');
   await tap('Fastest');
   await waitFor(hasText('Comparing Routes'), 'the comparison');
   await check('5-compare-routes');

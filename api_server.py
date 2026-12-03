@@ -9,6 +9,7 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
+import asyncio
 import httpx
 import osmnx as ox
 import networkx as nx
@@ -20,16 +21,18 @@ import threading
 
 from core.config import (
     SNAP_FINAL_POLYLINE, ENABLE_ROAD_VERIFY, ROAD_VERIFY_MAX_ROUNDS, MAX_SNAP_DISTANCE_M,
-    ENABLE_GOOGLE_ARRIVAL, ARRIVAL_TRIGGER_M,
+    ENABLE_GOOGLE_ARRIVAL, ARRIVAL_TRIGGER_M, ENABLE_GOOGLE_ETA, RIDER_TIME_FACTOR,
 )
 from routing.graph_manager import graph_manager
 from routing.algorithms import build_two_wheeler_penalties
-from routing.smart import plan_smart
+from routing.smart import plan_smart, time_penalties
 from routing.arrival import arrival_snaps
+from routing.corridor import section_time_s
+from routing.timing import allowed_on_estimates, choose, distinct, time_options, traffic_factor
 from routing.snapping import FAR_PIN_M, NoRoadNearby, find_snaps, nearby_junction_snaps, plan_route, snap_to_node
 from routing.edge_blacklist import edge_blacklist
 from services.external_api import (
-    search_places, fetch_traffic_data, snap_and_verify_route, snap_route_to_roads, fetch_arrival_path,
+    search_places, fetch_traffic_data, snap_and_verify_route, snap_route_to_roads, fetch_arrival_path, fetch_route_eta,
 )
 from database.mongo_client import connect_db, close_db
 from database.models import (
@@ -67,7 +70,7 @@ def _build_road_index():
 
 # Landmark bounds that make Dynamic planning several times faster (routing/landmarks.py). Built in the background after the
 # road index; until they are ready (or if they cannot be used for a request) the plain, slower heuristic is used.
-_landmark_state = {"lm": None, "building": False, "error": None}
+_landmark_state = {"lm": None, "time_lm": None, "building": False, "error": None}
 
 
 def _build_landmarks():
@@ -77,6 +80,8 @@ def _build_landmarks():
         print("[Landmarks] Building search landmarks in the background...")
         lm = Landmarks.build(graph_manager.G, build_two_wheeler_penalties())
         _landmark_state["lm"] = lm
+        # a second set for the riding-time search that checks each detour (routing/corridor.py)
+        _landmark_state["time_lm"] = Landmarks.build(graph_manager.G, time_penalties(build_two_wheeler_penalties()))
         print(f"[Landmarks] Ready: {len(lm.landmark_nodes)} landmarks in {lm.build_seconds:.0f}s")
     except Exception as exc:
         _landmark_state["error"] = f"{type(exc).__name__}: {exc}"
@@ -108,7 +113,7 @@ async def _checked_route(make_plan):
         'unavailable'  Google could not be asked
         'off'          the check is disabled
     """
-    plan = make_plan()
+    plan = await make_plan()
     if not ENABLE_ROAD_VERIFY:
         return plan, "off"
     for attempt in range(ROAD_VERIFY_MAX_ROUNDS):
@@ -120,7 +125,7 @@ async def _checked_route(make_plan):
         if attempt == ROAD_VERIFY_MAX_ROUNDS - 1:
             break
         try:
-            plan = make_plan()
+            plan = await make_plan()
         except nx.NetworkXNoPath:
             break
     return plan, "failed"
@@ -149,6 +154,83 @@ async def _destination_snaps(from_lat, from_lng, to_lat, to_lng):
     if no_road:
         raise no_road
     return snaps, "nearest_road"
+
+
+def _expressway_m(plan):
+    """Metres of motorway-class road (expressways and their flyovers) on a route."""
+    total = 0.0
+    for u, v in zip(plan["nodes"], plan["nodes"][1:]):
+        edge = min(graph_manager.G[u][v].values(), key=lambda d: float(d.get("length", 1.0)))
+        highway = edge.get("highway")
+        if isinstance(highway, list):
+            highway = highway[0] if highway else ""
+        if str(highway).startswith("motorway"):
+            total += float(edge.get("length", 0.0))
+    return total
+
+
+def _estimate_s(plan, congested_nodes=None, incident_nodes=None):
+    """Our own time for a route: the planned duration plus the extra time its jams and incidents cost."""
+    nodes = plan["nodes"]
+    if len(nodes) < 2:
+        return plan["duration_s"]
+    free = section_time_s(graph_manager.G, nodes)
+    slowed = section_time_s(graph_manager.G, nodes, congested_nodes=congested_nodes, incident_nodes=incident_nodes)
+    return plan["duration_s"] + max(0.0, slowed - free)
+
+
+def _rider_s(seconds):
+    """A travel time as shown to the rider (RIDER_TIME_FACTOR); None stays None."""
+    return None if seconds is None else round(seconds * RIDER_TIME_FACTOR, 1)
+
+
+async def _google_times(plans, measured):
+    """Google's time for each plan's line (None when unavailable). `measured` remembers lines already paid for."""
+    if not ENABLE_GOOGLE_ETA:
+        return [None] * len(plans)
+    keys = [tuple(plan["nodes"]) or tuple(map(tuple, plan["coords"])) for plan in plans]
+    missing = {key: plan for key, plan in zip(keys, plans) if key not in measured}
+    if missing:
+        async with httpx.AsyncClient() as client:
+            answers = await asyncio.gather(
+                *(fetch_route_eta(client, plan["coords"], plan["distance_m"]) for plan in missing.values()))
+        measured.update(zip(missing, answers))
+    return [measured[key] for key in keys]
+
+
+async def _fastest_option(base, measured, google_traffic_s, congested_nodes, incident_nodes):
+    """
+    Rides the candidate that saves time (routing/timing.py). Adds to the plan: duration_s (the time shown), time_source,
+    route_choice and options_compared.
+    """
+    candidates = distinct([("inner_roads", base)] + [(name, plan) for name, plan in base.get("alternatives", {}).items()])
+    plans = [plan for _, plan in candidates]
+    google = await _google_times(plans, measured)
+    estimates = [_estimate_s(plan, congested_nodes, incident_nodes) for plan in plans]
+    # today's traffic: Google's own live time against our estimate for the quickest-looking candidate
+    quickest = min(range(len(plans)), key=lambda i: estimates[i])
+    factor = traffic_factor(google_traffic_s, estimates[quickest])
+    competing, times, source = time_options(estimates, google, factor)
+    if source != "google_traffic":
+        allowed = set(allowed_on_estimates([_expressway_m(plan) for plan in plans]))
+        competing = [i for i in competing if i in allowed]
+    winner = competing[choose([{"distance_m": plans[i]["distance_m"], "time_s": times[i]} for i in competing])]
+
+    label, plan = candidates[winner]
+    return {
+        **base, **plan,
+        "alternatives": base.get("alternatives", {}),
+        "duration_s": round(times[winner], 1),
+        "time_source": source,
+        "route_choice": label,
+        # the inner-road preference only describes the inner-road candidate
+        "preference_level": base.get("preference_level") if label == "inner_roads" else 0.0,
+        "options_compared": [
+            {"name": candidates[i][0], "distance_km": round(plans[i]["distance_m"] / 1000, 2),
+             "minutes": round(times[i] / 60, 1), "chosen": i == winner}
+            for i in competing
+        ],
+    }
 
 
 @asynccontextmanager
@@ -197,8 +279,16 @@ async def get_route(from_lat: float, from_lng: float, to_lat: float, to_lng: flo
         return {"status": "error", "message": str(exc)}
 
     try:
-        plan, road_check = await _checked_route(
-            lambda: plan_route(graph_manager.G, graph_manager, "shortest", origins, destinations))
+        measured: dict = {}
+
+        async def shortest_plan():
+            plan = plan_route(graph_manager.G, graph_manager, "shortest", origins, destinations)
+            google = (await _google_times([plan], measured))[0]
+            if google:
+                return {**plan, "duration_s": round(google, 1), "time_source": "google_traffic"}
+            return {**plan, "time_source": "estimate"}
+
+        plan, road_check = await _checked_route(shortest_plan)
 
         coords = plan["coords"]
         dist_km = round(plan["distance_m"] / 1000, 2)
@@ -222,7 +312,9 @@ async def get_route(from_lat: float, from_lng: float, to_lat: float, to_lng: flo
 
         response = {
             "status": "success", "path": coords, "distance_km": dist_km, "road_check": road_check, "arrival": arrival,
-            "duration_s": plan["duration_s"],
+            "time_source": plan["time_source"],
+            "duration_s": _rider_s(plan["duration_s"]),
+            "time_factor": RIDER_TIME_FACTOR,
             "origin_snap": plan["origin_snap"], "destination_snap": plan["destination_snap"],
             "maneuvers": plan["maneuvers"],
         }
@@ -266,11 +358,18 @@ async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng:
 
     try:
         plan_args = dict(penalties=penalties, congested_nodes=congested_nodes, incident_nodes=incident_penalties,
-                         landmarks=_landmark_state["lm"])
-        # inner roads first, within a detour budget; through traffic when the way round is too long (routing/smart.py)
-        plan, road_check = await _checked_route(
-            lambda: plan_smart(graph_manager.G, graph_manager, origins, destinations, **plan_args))
+                         landmarks=_landmark_state["lm"], time_landmarks=_landmark_state.get("time_lm"))
+        # inner roads first, within a detour budget (routing/smart.py); then ride whichever candidate saves time
+        measured: dict = {}
 
+        async def dynamic_plan():
+            base = plan_smart(graph_manager.G, graph_manager, origins, destinations, **plan_args)
+            return await _fastest_option(base, measured, duration_s, congested_nodes, incident_penalties)
+
+        plan, road_check = await _checked_route(dynamic_plan)
+
+        plan["through_traffic"] = any(a in congested_nodes and b in congested_nodes
+                                      for a, b in zip(plan["nodes"], plan["nodes"][1:]))
         coords  = plan["coords"]
         dist_km = round(plan["distance_m"] / 1000, 2)
         google_mins = round(duration_s / 60, 1) if duration_s else None
@@ -298,14 +397,22 @@ async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng:
             "status": "success",
             "path": coords,
             "distance_km": dist_km,
-            "duration_s": plan["duration_s"],
+            "duration_s": _rider_s(plan["duration_s"]),
+            "time_factor": RIDER_TIME_FACTOR,
             "google_base_duration_mins": google_mins,
             "congested_nodes_avoided": len(congested_nodes),
             "road_check": road_check,
+            "time_source": plan["time_source"],
+            "route_choice": plan["route_choice"],
+            "options_compared": [{**option, "minutes": round(option["minutes"] * RIDER_TIME_FACTOR, 1)}
+                                 for option in plan["options_compared"]],
+            # Google's OWN route for this trip, live traffic, on the same rider-time scale as duration_s
+            "google_route_duration_s": _rider_s(duration_s),
             "arrival": arrival,
             "direct_distance_km": round(plan["direct_distance_m"] / 1000, 2),
             "preference_level": plan["preference_level"],
             "through_traffic": plan["through_traffic"],
+            "detours_removed": plan["detours_removed"],
             "origin_snap": plan["origin_snap"],
             "destination_snap": plan["destination_snap"],
             "maneuvers": plan["maneuvers"],

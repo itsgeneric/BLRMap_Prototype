@@ -35,6 +35,15 @@ export interface RouteResponse {
   distance_km?: number;
   /** planned travel time in seconds: sent by the backend, or filled in by the app (lib/routeInfo.ts) */
   duration_s?: number;
+  /** where duration_s comes from: Google's live traffic along THIS route, or our own estimate */
+  time_source?: 'google_traffic' | 'estimate_traffic_adjusted' | 'estimate';
+  /** live-traffic time of Google's OWN route for the same trip, seconds */
+  google_route_duration_s?: number | null;
+  /** what the server multiplied its times by to get rider time (1 = unadjusted) */
+  time_factor?: number;
+  /** which candidate was ridden, and what it was compared with */
+  route_choice?: 'inner_roads' | 'quickest' | 'direct';
+  options_compared?: { name: string; distance_km: number; minutes: number; chosen: boolean }[];
   /** how the end point was chosen: 'google_approach' = no road beside the pin, ends where Google comes to it from */
   arrival?: 'nearest_road' | 'google_approach';
   /** the backend's Google road check of this route */

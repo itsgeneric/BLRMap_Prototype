@@ -5,6 +5,7 @@ import { Navigation, Eye, List, ChevronUp, ChevronDown, Check, Zap, ArrowRight }
 import { RouteResponse, RouteMode } from '@/lib/types';
 import { cleanManeuverText, formatDistance } from '@/lib/geo';
 import { routeMinutes } from '@/lib/eta';
+import { timeLabel, isLiveTime, comparableTimes, googleComparison } from '@/lib/timeInfo';
 
 interface BottomActionBarProps {
   routeData: RouteResponse | null;
@@ -105,7 +106,9 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                 <span>⚡ Comparing Routes</span>
               </span>
               <span>
-                {timeDiffMins > 0 ? (
+                {!comparableTimes(shortestRouteData, dynamicRouteData) ? (
+                  <span className="text-slate-400">Times can't be compared</span>
+                ) : timeDiffMins > 0 ? (
                   <span className={isDynamicFaster ? 'text-pink-400' : 'text-sky-400'}>
                     {isDynamicFaster ? `Dynamic saves ${timeDiffMins} min` : `Shortest saves ${timeDiffMins} min`}
                   </span>
@@ -147,7 +150,7 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-400 mt-0.5 truncate font-medium">
-                  Direct algorithm path
+                  Direct · {timeLabel(shortestRouteData)}
                 </div>
               </button>
 
@@ -181,7 +184,7 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-400 mt-0.5 truncate font-medium">
-                  Avoids congested nodes
+                  2-wheeler · {timeLabel(dynamicRouteData)}
                 </div>
               </button>
             </div>
@@ -197,11 +200,16 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                 <span className="text-xs sm:text-sm font-bold text-slate-300 font-mono">
                   ({distanceKm.toFixed(1)} km)
                 </span>
-                {routeData.google_base_duration_mins && (
-                  <span className="text-[9px] sm:text-[11px] font-bold text-pink-400 bg-pink-500/10 px-1.5 py-0.5 rounded-md border border-pink-500/20">
-                    Live Traffic
-                  </span>
-                )}
+                {/* "Live traffic" only when this number really is Google's live time for this route */}
+                <span
+                  className={`text-[9px] sm:text-[11px] font-bold px-1.5 py-0.5 rounded-md border ${
+                    isLiveTime(routeData)
+                      ? 'text-pink-400 bg-pink-500/10 border-pink-500/20'
+                      : 'text-slate-400 bg-slate-500/10 border-slate-500/20'
+                  }`}
+                >
+                  {timeLabel(routeData)}
+                </span>
               </div>
               <div className="text-[11px] sm:text-xs text-slate-400 font-medium mt-0.5 flex items-center gap-1.5 truncate">
                 <span className="capitalize text-slate-200 font-semibold">
@@ -210,6 +218,15 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                 <span>•</span>
                 <span>{maneuvers.length} maneuvers</span>
               </div>
+              {googleComparison(routeData) && (
+                <div
+                  className={`text-[11px] sm:text-xs font-bold mt-0.5 ${
+                    googleComparison(routeData)!.tone === 'faster' ? 'text-emerald-400' : 'text-slate-300'
+                  }`}
+                >
+                  {googleComparison(routeData)!.text}
+                </div>
+              )}
             </div>
 
             {maneuvers.length > 0 && (

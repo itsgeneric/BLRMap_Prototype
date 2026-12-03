@@ -412,6 +412,11 @@ def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_
     d = dst_snap[nodes[-1]]
     if COLLAPSE_MICRO_LOOPS and len(nodes) >= 4:
         nodes = collapse_micro_loops(nodes, G, cost_fn=weight)
+    return assemble_route(G, graph_mgr, nodes, o, d)
+
+
+def assemble_route(G, graph_mgr, nodes, o, d):
+    """The full answer (line, distance, time, turns) for a run of junctions between two snapped pins."""
     body = graph_mgr.route_nodes_to_coords(nodes)
     coords = o.after_coords + body[1:] + d.before_coords[1:]
     distance_m = o.after_m + calc_route_distance(G, nodes) + d.before_m
@@ -420,7 +425,7 @@ def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_
     ridden += list(zip(nodes, nodes[1:]))
     if d.edge and d.before_m > 1:
         ridden.append((d.node_before, d.node_after))
-    return {"nodes": nodes, "coords": coords, "distance_m": distance_m, "ridden_edges": ridden,
+    return {"nodes": nodes, "coords": coords, "distance_m": distance_m, "ridden_edges": ridden, "ends": (o, d),
             "duration_s": round(estimate_duration_s(G, nodes, o, d), 1),
             "origin_snap": o.summary(), "destination_snap": d.summary(),
             "maneuvers": _route_maneuvers(G, nodes, o, d)}

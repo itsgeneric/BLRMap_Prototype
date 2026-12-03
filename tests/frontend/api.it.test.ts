@@ -88,6 +88,17 @@ test("a backend that times its routes: its times are used for both, not the app'
   assert.equal((await api.fetchRoute('dynamic', FROM, TO)).duration_s, 1500);
 });
 
+test("Fastest never calls an estimate faster than a Google time: the shorter route is offered", async () => {
+  backend.handler = (url: URL) => ({
+    body: url.pathname === '/dynamic-route'
+      ? backendBody({ duration_s: 300, time_source: 'estimate' })
+      : backendBody({ duration_s: 900, time_source: 'google_traffic' }),
+  });
+  const both = await api.fetchBothRoutes(FROM, TO);
+  assert.equal(both.fastestChoice, 'shortest');
+  assert.equal(both.timeDiffMins, 0);
+});
+
 test('a tie keeps the shortest route', async () => {
   backend.handler = serve(5.5, 6.875, null); // 15 min each
   assert.equal((await api.fetchBothRoutes(FROM, TO)).fastestChoice, 'shortest');

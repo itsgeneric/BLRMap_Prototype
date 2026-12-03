@@ -125,6 +125,7 @@ class ApiArrivalTests(unittest.TestCase):
     def setUp(self):
         self.google = AsyncMock(return_value=GOOGLE)
         for p in (mock.patch.object(api_server, 'fetch_arrival_path', self.google),
+                  mock.patch.object(api_server, 'fetch_route_eta', AsyncMock(return_value=None)),
                   mock.patch.object(api_server, 'fetch_traffic_data', AsyncMock(return_value=(None, []))),
                   mock.patch.object(api_server, 'snap_and_verify_route', AsyncMock(return_value=([], 'checked'))),
                   mock.patch.object(api_server.db, 'create_journey_from_route', AsyncMock(return_value=None)),

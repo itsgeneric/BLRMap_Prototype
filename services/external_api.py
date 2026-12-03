@@ -2,7 +2,7 @@ import httpx
 from core.config import (
     GOOGLE_KEY, ROUTES_KEY, ROUTES_API_URL,
     ROADS_KEY, ROADS_SNAP_API_URL, VERIFY_SHADOW_MODE,
-    ROAD_VERIFY_MAX_DEVIATION_M, ROAD_VERIFY_SPACING_M, ROAD_VERIFY_MAX_REQUESTS
+    ROAD_VERIFY_MAX_DEVIATION_M, ROAD_VERIFY_SPACING_M, ROAD_VERIFY_MAX_REQUESTS, ETA_MAX_DISTANCE_MISMATCH,
 )
 
 
@@ -427,4 +427,53 @@ async def fetch_arrival_path(client: httpx.AsyncClient, from_lat, from_lng, to_l
         return [(point[0], point[1]) for point in decode_polyline(encoded)] or None
     except Exception as exc:
         print(f"[Arrival] Google request failed: {type(exc).__name__} - {exc}")
+        return None
+
+
+async def fetch_route_eta(client: httpx.AsyncClient, coords: list, distance_m: float):
+    """
+    Google's live-traffic, two-wheeler travel time in seconds along OUR route (coords as [[lat, lng], ...]), or None.
+
+    Google is given points spread along the route as pass-through waypoints. If the distance it then reports differs from
+    ours by more than ETA_MAX_DISTANCE_MISMATCH, it did not follow our route (a one-way point, a road it does not have):
+    its time would belong to a different ride, so it is not used. Never raises.
+    """
+    if not ROUTES_KEY or not coords or len(coords) < 2 or distance_m <= 0:
+        return None
+    from routing.timing import via_points
+
+    def waypoint(lat, lng, via=False):
+        point = {"location": {"latLng": {"latitude": float(lat), "longitude": float(lng)}}}
+        if via:
+            point["via"] = True
+        return point
+
+    body = {
+        "origin": waypoint(*coords[0]),
+        "destination": waypoint(*coords[-1]),
+        "intermediates": [waypoint(lat, lng, via=True) for lat, lng in via_points(coords)],
+        "travelMode": "TWO_WHEELER",
+        "routingPreference": "TRAFFIC_AWARE",
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": ROUTES_KEY,
+        "X-Goog-FieldMask": "routes.duration,routes.distanceMeters",
+    }
+    try:
+        res = await client.post(ROUTES_API_URL, json=body, headers=headers, timeout=8.0)
+        if res.status_code != 200:
+            print(f"[ETA] Google Routes API HTTP {res.status_code}: {res.text[:200]}")
+            return None
+        route = (res.json().get("routes") or [None])[0]
+        if not route or not route.get("duration"):
+            return None
+        seconds = float(str(route["duration"]).rstrip("s"))
+        google_m = float(route.get("distanceMeters", 0))
+        if seconds <= 0 or abs(google_m - distance_m) > ETA_MAX_DISTANCE_MISMATCH * distance_m + 100:
+            print(f"[ETA] Google did not follow our route ({google_m:.0f} m against {distance_m:.0f} m): time not used")
+            return None
+        return seconds
+    except Exception as exc:
+        print(f"[ETA] Google request failed: {type(exc).__name__} - {exc}")
         return None
