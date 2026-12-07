@@ -43,12 +43,11 @@ test('only the four coordinates are sent: the backend accepts nothing else', asy
   for (const r of backend.requests) assert.deepEqual(Object.keys(r.query).sort(), ['from_lat', 'from_lng', 'to_lat', 'to_lng']);
 });
 
-test("a single route keeps the backend's path and gets the original time: live traffic, else distance at 24 km/h", async () => {
+test("a single route keeps the backend's path; without live traffic it is timed at one common pace", async () => {
   const plain = await api.fetchRoute('shortest', FROM, TO);
   assert.deepEqual(plain.path, PATH);
-  assert.equal(plain.duration_s, 15 * 60); // 6 km at 24 km/h
-  backend.handler = serve(6, 7, 21.6);
-  assert.equal((await api.fetchRoute('dynamic', FROM, TO)).duration_s, 22 * 60);
+  assert.deepEqual([plain.duration_s, plain.time_source], [15 * 60, 'estimate']); // 6 km at 24 km/h
+  assert.equal((await api.fetchRoute('dynamic', FROM, TO)).duration_s, 1050); // 7 km at 24 km/h
 });
 
 test('turn instructions are estimated from the shape because the backend sends none', async () => {
@@ -56,40 +55,28 @@ test('turn instructions are estimated from the shape because the backend sends n
   assert.deepEqual(r.maneuvers.map((m: any) => m.type), ['depart', 'turn_right', 'arrive']);
 });
 
-test('Fastest without live traffic: 22 km/h against 27.5 km/h, as the app always compared them', async () => {
-  const both = await api.fetchBothRoutes(FROM, TO); // 6 km -> 16 min, 7 km -> 15 min
-  assert.equal(both.shortest.duration_s, 16 * 60);
-  assert.equal(both.dynamic.duration_s, 15 * 60);
-  assert.equal(both.fastestChoice, 'dynamic');
-  assert.equal(both.timeDiffMins, 1);
-});
-
-test("Fastest with live traffic: the main-road route takes Google's time", async () => {
-  backend.handler = serve(6, 12, 20); // shortest 20 min (traffic), dynamic 12 km at 27.5 = 26 min
-  const both = await api.fetchBothRoutes(FROM, TO);
-  assert.equal(both.shortest.duration_s, 20 * 60);
-  assert.equal(both.dynamic.duration_s, 26 * 60);
+test('Fastest without live traffic: one pace for both, so the shorter route is never shown as slower', async () => {
+  const both = await api.fetchBothRoutes(FROM, TO); // 6 km -> 15 min, 7 km -> 17.5 min
+  assert.equal(both.shortest.duration_s, 900);
+  assert.equal(both.dynamic.duration_s, 1050);
   assert.equal(both.fastestChoice, 'shortest');
 });
 
-test("a backend that times its routes: its times are used for both, not the app's formulas", async () => {
+test("the server's road-speed times are not used: they ignore traffic", async () => {
   backend.handler = (url: URL) => ({
     body: backendBody({
-      distance_km: url.pathname === '/dynamic-route' ? 7 : 6,
-      duration_s: url.pathname === '/dynamic-route' ? 1500 : 1200,
-      google_base_duration_mins: url.pathname === '/dynamic-route' ? 40 : null,
+      distance_km: url.pathname === '/dynamic-route' ? 5 : 6,
+      duration_s: url.pathname === '/dynamic-route' ? 1500 : 900, // "the longer main road is quicker"
     }),
   });
   const both = await api.fetchBothRoutes(FROM, TO);
-  assert.equal(both.shortest.duration_s, 1200);
-  assert.equal(both.dynamic.duration_s, 1500);
-  assert.equal(both.fastestChoice, 'shortest');
-  assert.equal(both.timeDiffMins, 5);
-  assert.equal((await api.fetchRoute('dynamic', FROM, TO)).duration_s, 1500);
+  assert.equal(both.dynamic.duration_s, 750);
+  assert.equal(both.shortest.duration_s, 900);
+  assert.equal(both.fastestChoice, 'dynamic');
 });
 
 test('a tie keeps the shortest route', async () => {
-  backend.handler = serve(5.5, 6.875, null); // 15 min each
+  backend.handler = serve(6, 6, null); // 15 min each
   assert.equal((await api.fetchBothRoutes(FROM, TO)).fastestChoice, 'shortest');
 });
 

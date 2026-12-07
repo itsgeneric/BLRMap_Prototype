@@ -39,6 +39,10 @@ export interface RouteResponse {
   arrival?: 'nearest_road' | 'google_approach';
   /** the backend's Google road check of this route */
   road_check?: 'passed' | 'failed' | 'unavailable' | 'off';
+  /** where the time shown comes from: Google's live traffic along this route, or one common pace (lib/routeTiming.ts) */
+  time_source?: 'live' | 'estimate';
+  /** 'direct': Dynamic mode is showing the direct route because live traffic makes it quicker */
+  route_choice?: 'direct';
   /** true when the app had to estimate duration_s because the backend sent none */
   time_from_app?: boolean;
   /** where the route really starts / ends (on a road) and how far that is from the pin */

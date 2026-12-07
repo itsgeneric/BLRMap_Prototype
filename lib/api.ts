@@ -1,7 +1,9 @@
 import { Point, RouteMode, RouteResponse, SearchResult, IncidentType, RoadIncident } from './types';
 
 import { API_BASE } from './apiBase';
-import { completeRoute, comparisonMinutes } from './routeInfo';
+import { completeRoute } from './routeInfo';
+import { liveSeconds, liveTimeAvailable } from './liveTime';
+import { timeTogether, directIsQuicker } from './routeTiming';
 import { requestRoute } from './routeClient';
 import { shortPlaceName } from './pinActions';
 import { BENGALURU_BOUNDS, onlyBengaluru } from './bengaluru';
@@ -121,16 +123,8 @@ export async function searchPlaces(query: string, signal?: AbortSignal): Promise
   return [];
 }
 
-/**
- * Calculates route strictly using YOUR Python Backend Algorithm (A*, 2W Penalties, Dynamic Traffic)
- * on http://127.0.0.1:8000.
- */
-export async function fetchRoute(
-  mode: RouteMode,
-  from: Point,
-  to: Point,
-  signal?: AbortSignal
-): Promise<RouteResponse> {
+/** One route exactly as the backend planned it, with its turn list; not yet timed. */
+async function plannedRoute(mode: RouteMode, from: Point, to: Point, signal?: AbortSignal): Promise<RouteResponse> {
   // All the request logic (timeout, retries, cancel handling, readable errors) lives in lib/routeClient.ts, where it is tested.
   const res = await requestRoute(
     { fetchImpl: (input, init) => fetch(input, init), baseUrl: getApiBase() },
@@ -139,7 +133,45 @@ export async function fetchRoute(
     to,
     signal
   );
-  return completeRoute(res); // travel time and turn list (see lib/routeInfo.ts)
+  return completeRoute(res); // turn list (see lib/routeInfo.ts)
+}
+
+/** The same routes with the time to show: live traffic for all of them, or one common pace for all of them. */
+export async function timeRoutes(routes: RouteResponse[], live = true): Promise<RouteResponse[]> {
+  const seconds = await Promise.all(routes.map((r) => (live ? liveSeconds(r.path, r.distance_km) : null)));
+  return timeTogether(routes, seconds);
+}
+
+export interface FetchRouteOptions {
+  /** Dynamic only: just the backend's dynamic route, without checking whether the direct one is quicker */
+  plain?: boolean;
+  /** false: do not ask Google for live times (for a route needed at once) */
+  live?: boolean;
+}
+
+/**
+ * Calculates a route with the Python backend and times it. Dynamic mode is also checked against the direct route: when
+ * live traffic says the direct one is clearly quicker, that is the one offered.
+ */
+export async function fetchRoute(
+  mode: RouteMode,
+  from: Point,
+  to: Point,
+  signal?: AbortSignal,
+  options: FetchRouteOptions = {}
+): Promise<RouteResponse> {
+  const live = options.live !== false;
+  const compare = mode === 'dynamic' && !options.plain && live && liveTimeAvailable();
+  const [res, direct] = await Promise.all([
+    plannedRoute(mode, from, to, signal),
+    compare ? plannedRoute('shortest', from, to, signal) : Promise.resolve(null),
+  ]);
+  if (res.status !== 'success' || !res.path) return res;
+  if (direct?.status === 'success' && direct.path) {
+    const [dynamicTimed, directTimed] = await timeRoutes([res, direct]);
+    return directIsQuicker(directTimed, dynamicTimed) ? { ...directTimed, route_choice: 'direct' } : dynamicTimed;
+  }
+  return (await timeRoutes([res], live))[0];
 }
 
 export interface BothRoutesResponse {
@@ -160,29 +192,25 @@ export async function fetchBothRoutes(
   signal?: AbortSignal
 ): Promise<BothRoutesResponse> {
   const [shortestRes, dynamicRes] = await Promise.allSettled([
-    fetchRoute('shortest', from, to, signal),
-    fetchRoute('dynamic', from, to, signal),
+    plannedRoute('shortest', from, to, signal),
+    plannedRoute('dynamic', from, to, signal),
   ]);
 
   const aborted = [shortestRes, dynamicRes].some((r) => r.status === 'fulfilled' && r.value.aborted === true);
 
-  const shortest =
+  let shortest =
     shortestRes.status === 'fulfilled' && shortestRes.value.status === 'success'
       ? shortestRes.value
       : null;
-  const dynamic =
+  let dynamic =
     dynamicRes.status === 'fulfilled' && dynamicRes.value.status === 'success'
       ? dynamicRes.value
       : null;
 
-  // The backend times both routes with one model; compare those times. Only for a backend that sends none is the app's
-  // original comparison used. Either way each route keeps the compared time, so the cards, the choice and the arrival
-  // time during the ride all show the same number.
-  if (shortest?.time_from_app || dynamic?.time_from_app) {
-    const compared = comparisonMinutes(shortest, dynamic);
-    if (shortest) shortest.duration_s = compared.shortest * 60;
-    if (dynamic) dynamic.duration_s = compared.dynamic * 60;
-  }
+  // Both routes are timed the same way, so the cards, the choice and the arrival time during the ride agree.
+  const timed = await timeRoutes([shortest, dynamic].filter((r): r is RouteResponse => r !== null), !aborted);
+  if (shortest) shortest = timed.shift()!;
+  if (dynamic) dynamic = timed.shift()!;
   const minutes = (route: typeof shortest) => (route?.duration_s != null ? Math.max(1, Math.round(route.duration_s / 60)) : Infinity);
   const shortestEstMins = minutes(shortest);
   const dynamicEstMins = minutes(dynamic);

@@ -196,7 +196,7 @@ test("a server error is shown once, and the same message is never stacked", asyn
   assert.equal(spinner(), false);
 });
 
-test('Fastest mode asks both endpoints and picks by the original comparison', async () => {
+test('Fastest mode asks both endpoints and, without live traffic, picks the shorter ride', async () => {
   routeAnswer = (url: URL) => ({ body: backendBody({ distance_km: url.pathname === '/dynamic-route' ? 7 : 6 }) });
   props('ModeSelector').onSelectMode('fastest');
   search().onSelectOrigin(A);
@@ -204,9 +204,9 @@ test('Fastest mode asks both endpoints and picks by the original comparison', as
   await until(() => panel(), 'both routes');
   await settle();
   assert.deepEqual(backend.routeRequests().map((r: any) => r.path).sort(), ['/dynamic-route', '/route']);
-  assert.equal(panel().selectedRouteType, 'dynamic'); // 15 min against 16 min
-  assert.equal(panel().shortestRouteData.duration_s, 960);
-  assert.equal(panel().dynamicRouteData.duration_s, 900);
+  assert.equal(panel().selectedRouteType, 'shortest'); // one pace: 6 km = 15 min, 7 km = 17.5 min
+  assert.equal(panel().shortestRouteData.duration_s, 900);
+  assert.equal(panel().dynamicRouteData.duration_s, 1050);
   assert.equal(toasts().length, 0);
 });
 
@@ -214,10 +214,10 @@ test('Fastest mode: starting the other card navigates that route with that card\
   routeAnswer = (url: URL) => ({ body: backendBody({ distance_km: url.pathname === '/dynamic-route' ? 7 : 6 }) });
   props('ModeSelector').onSelectMode('fastest');
   await chooseTrip();
-  panel().onStartNavigation('shortest');
+  panel().onStartNavigation('dynamic');
   await until(() => map().isNavigating, 'start');
   await sleep(30);
-  assert.ok(Math.abs(footer().remainingSeconds - 960) < 5, `got ${footer().remainingSeconds}`);
+  assert.ok(Math.abs(footer().remainingSeconds - 1050) < 5, `got ${footer().remainingSeconds}`);
 });
 
 // ------------------------------------------------------------------ destination without a start
@@ -384,10 +384,10 @@ test('when the drawn route is shorter than the reported distance, progress still
   await startTrip();
   await sleep(20);
   assert.ok(Math.abs(footer().remainingMeters - 1200) < 15, `before the first fix: ${footer().remainingMeters}`);
-  // 1.8 km at 24 km/h = 4.5, shown as 5 min
-  assert.ok(Math.abs(footer().remainingSeconds - 300) < 5, `got ${footer().remainingSeconds}`);
+  // 1.8 km at 24 km/h = 4.5 min
+  assert.ok(Math.abs(footer().remainingSeconds - 270) < 5, `got ${footer().remainingSeconds}`);
   ride(10, { seconds: 1 });
-  assert.ok(Math.abs(footer().remainingSeconds - 297) < 6, `no jump on the first fix: ${footer().remainingSeconds}`);
+  assert.ok(Math.abs(footer().remainingSeconds - 267) < 6, `no jump on the first fix: ${footer().remainingSeconds}`);
 });
 
 test('a second trip gets a fresh arrival time and distance', async () => {
@@ -494,12 +494,12 @@ test("street names and turns sent by the backend are shown as sent", async () =>
     { type: 'turn_right', instruction: 'Turn right onto 7th Cross', road_name: '7th Cross', distance_m: 600, lat: north(600), lng: east(0) },
     { type: 'arrive', instruction: 'Arrive at destination', road_name: '', distance_m: 0, lat: north(600), lng: east(600) },
   ];
-  routeAnswer = () => ({ body: backendBody({ maneuvers, duration_s: 420 }) });
+  routeAnswer = () => ({ body: backendBody({ maneuvers }) });
   await startTrip();
   ride(100);
   await sleep(20);
   assert.equal(banner().currentManeuver.road_name, '7th Cross');
-  assert.ok(Math.abs(footer().remainingSeconds - 420) < 40, `got ${footer().remainingSeconds}`);
+  assert.ok(Math.abs(footer().remainingSeconds - 180) < 40, `got ${footer().remainingSeconds}`);
 });
 
 for (const [check, expected] of [

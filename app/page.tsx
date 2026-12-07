@@ -11,7 +11,8 @@ import {
   TripSummary,
   RoadIncident,
 } from '@/lib/types';
-import { fetchRoute, fetchBothRoutes, fetchActiveIncidents, reverseGeocode } from '@/lib/api';
+import { fetchRoute, fetchBothRoutes, timeRoutes, fetchActiveIncidents, reverseGeocode } from '@/lib/api';
+import { directIsQuicker } from '@/lib/routeTiming';
 import { createLatest } from '@/lib/latest';
 import { applyPinAction, PinAction } from '@/lib/pinActions';
 import { haversineMeters, pathLengthMeters } from '@/lib/geo';
@@ -402,26 +403,29 @@ export default function NavigationApp() {
     try {
       // A Dynamic route takes the server much longer to work out. So ask for the quick one first and ride it at once,
       // then switch to the Dynamic route when it arrives, if the rider is still on it.
-      let shownQuick = false;
+      let shownQuick: RouteResponse | null = null;
       if (rerouteMode === 'dynamic') {
-        const quick = await fetchRoute('shortest', rerouteOrigin, destination, signal);
+        const quick = await fetchRoute('shortest', rerouteOrigin, destination, signal, { live: false });
         if (quick.aborted || !latestRoute.current.isCurrent(token)) return;
         if (usable(quick)) {
           show(quick);
-          shownQuick = true;
+          shownQuick = quick;
           setIsRerouting(false);
           if (voiceEnabled) voiceGuidance.speak('New route found');
         }
       }
 
-      const res = await fetchRoute(rerouteMode, rerouteOrigin, destination, signal);
+      const res = await fetchRoute(rerouteMode, rerouteOrigin, destination, signal, { plain: true, live: !shownQuick });
       if (res.aborted || !latestRoute.current.isCurrent(token)) return;
 
       if (usable(res)) {
         if (shownQuick) {
+          // switch only if live traffic does not favour the route already being ridden
+          const [quickTimed, betterTimed] = await timeRoutes([shownQuick, res]);
+          if (!latestRoute.current.isCurrent(token)) return;
           const here = gpsRef.current;
           const off = here ? projectOnRoute(buildRoute(res.path!), here.lat, here.lng).distanceM : 0;
-          if (off <= UPGRADE_WITHIN_M) show(res);
+          if (off <= UPGRADE_WITHIN_M && !directIsQuicker(quickTimed, betterTimed)) show(betterTimed);
         } else {
           show(res);
           if (voiceEnabled) voiceGuidance.speak('New route found');

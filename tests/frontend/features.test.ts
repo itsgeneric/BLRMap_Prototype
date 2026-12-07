@@ -1,10 +1,9 @@
-// Rider time, Bengaluru search, turn clean-up, "continue straight", screen-on, the completion card.
+// Bengaluru search, turn clean-up, "continue straight", screen-on, the completion card.
 // Run from the repo root:  node --test "tests/frontend/*.test.ts"
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/register.mjs';
 
-const { riderSeconds, MAX_AVERAGE_KMH } = await import('../../lib/riderTime.ts');
 const { refineManeuvers, turnArrowPath } = await import('../../lib/instructions.ts');
 const { onlyBengaluru, inBengaluru, BENGALURU_BOUNDS } = await import('../../lib/bengaluru.ts');
 const { searchPlaces } = await import('../../lib/api.ts');
@@ -22,27 +21,6 @@ const man = (type: string, road_name: string, e: number, n: number, distance_m =
   return { type, road_name, lat, lng, distance_m, instruction: type } as any;
 };
 const types = (list: any[]) => list.map((m) => m.type);
-
-// ------------------------------------------------------------------ rider time
-test('rider time is shorter by the factor', () => {
-  assert.equal(riderSeconds(1200, 5, 0.75), 900);
-});
-
-test('it never claims a faster city average than the limit, and never makes a time longer', () => {
-  const shortened = riderSeconds(1000, 7, 0.75); // 750 s would be 33.6 km/h
-  assert.equal(shortened, Math.round((7 / MAX_AVERAGE_KMH) * 3600));
-  assert.equal(riderSeconds(600, 7, 0.75), 600, 'already faster than the limit: left alone');
-});
-
-test('a factor of 1, or a missing time, changes nothing', () => {
-  assert.equal(riderSeconds(1200, 5, 1), 1200);
-  assert.equal(riderSeconds(0, 5, 0.75), 0);
-});
-
-test('equal server times stay equal: neither route type is favoured', () => {
-  assert.equal(riderSeconds(1500, 8, 0.75), riderSeconds(1500, 8, 0.75));
-  assert.ok(riderSeconds(1400, 8, 0.75) < riderSeconds(1500, 8, 0.75));
-});
 
 // ------------------------------------------------------------------ turns checked against the drawn line
 const STRAIGHT: [number, number][] = [at(0, 0), at(0, 200), at(0, 400), at(0, 600)];

@@ -148,7 +148,7 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-400 mt-0.5 truncate font-medium">
-                  Direct algorithm path
+                  Direct · {shortestRouteData.time_source === 'live' ? 'Live traffic' : 'Estimate'}
                 </div>
               </button>
 
@@ -182,7 +182,7 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-400 mt-0.5 truncate font-medium">
-                  Avoids congested nodes
+                  2-wheeler · {dynamicRouteData.time_source === 'live' ? 'Live traffic' : 'Estimate'}
                 </div>
               </button>
             </div>
@@ -198,14 +198,20 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                 <span className="text-xs sm:text-sm font-bold text-slate-300 font-mono">
                   ({distanceKm.toFixed(1)} km)
                 </span>
-                {/* the number is an estimate, not Google's live time */}
-                <span className="text-[9px] sm:text-[11px] font-bold text-slate-400 bg-slate-500/10 px-1.5 py-0.5 rounded-md border border-slate-500/20">
-                  Estimate
+                {/* "Live traffic" only when this number is Google's live time for this route */}
+                <span
+                  className={`text-[9px] sm:text-[11px] font-bold px-1.5 py-0.5 rounded-md border ${
+                    routeData.time_source === 'live'
+                      ? 'text-pink-400 bg-pink-500/10 border-pink-500/20'
+                      : 'text-slate-400 bg-slate-500/10 border-slate-500/20'
+                  }`}
+                >
+                  {routeData.time_source === 'live' ? 'Live traffic' : 'Estimate'}
                 </span>
               </div>
               <div className="text-[11px] sm:text-xs text-slate-400 font-medium mt-0.5 flex items-center gap-1.5 truncate">
                 <span className="capitalize text-slate-200 font-semibold">
-                  {mode === 'shortest' ? 'Shortest Distance' : 'Dynamic BLR Route'}
+                  {mode === 'shortest' ? 'Shortest Distance' : routeData.route_choice === 'direct' ? 'Direct is quicker now' : 'Dynamic BLR Route'}
                 </span>
                 <span>•</span>
                 <span>{maneuvers.length} maneuvers</span>
