@@ -10,6 +10,8 @@
 
 An end-to-end, graph-theoretic two-wheeler navigation system and empirical research framework tailored for densely populated cities with high mixed-traffic volumes, evaluated on the road network of Bengaluru, India (308,643 vertices, 740,822 directed edges).
 
+> **Status (December 2026):** BLRMap is being proposed to the Greater Bengaluru Authority (GBA) and the traffic police authorities.
+
 ---
 
 ---
@@ -243,10 +245,11 @@ BLRMap_Prototype/
 If you use this framework or methodology in your research, please cite our paper:
 
 ```bibtex
-@article{two_wheeler_routing_bengaluru2026,
+@misc{two_wheeler_routing_bengaluru2026,
   title={Design and Empirical Evaluation of a Two-Wheeler-Aware Routing Framework for Urban Road Networks},
-  author={Anirudh, R and Shwetha, M D and Vikhyath, K B and Akshath, G and Kumar, A Nikhil and Chiranandan, T M},
-  journal={Department of Computer Science and Engineering, BNM Institute of Technology},
+  author={Anirudh, R and Swetha, M D and Vikhyath, K B and Akshath, G and Kumar, A Nikhil and Chiranandan, T M},
+  note={Submitted to an IEEE conference},
+  institution={Department of Computer Science and Engineering, BNM Institute of Technology},
   address={Bengaluru, India},
   year={2026}
 }
