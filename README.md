@@ -1,93 +1,48 @@
-# BLRMap — Two-Wheeler Navigation Framework
+# BLRMap (BLRNav) — Smart Two-Wheeler Navigation for Bengaluru
 
-[![Next.js](https://img.shields.io/badge/Frontend-Next.js%2015-black?style=flat-square&logo=next.js)](https://nextjs.org/)
-[![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688?style=flat-square&logo=fastapi)](https://fastapi.tiangolo.com/)
-[![Capacitor](https://img.shields.io/badge/Mobile-Capacitor%208%20Android-119EFF?style=flat-square&logo=capacitor)](https://capacitorjs.com/)
-[![Python](https://img.shields.io/badge/Engine-Python%203.11+-3776AB?style=flat-square&logo=python)](https://python.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=flat-square)](LICENSE)
-
-A two-wheeler-aware urban routing engine and Android navigation app built for Bengaluru's road network.
+**BLRMap** is an Android navigation app built specifically for two-wheeler riders in Bengaluru. Instead of sending bikes and scooters onto the same gridlocked main roads as cars and buses, BLRMap finds practical inner-road routes, tracks live traffic, and guides you turn by turn.
 
 > **Status (December 2026):** BLRMap is being proposed to the Greater Bengaluru Authority (GBA) and the traffic police authorities.
 
 ---
 
-## Features
+## Download & Install (Android)
 
-- **Two-Wheeler Routing Modes:**
-  - **Shortest** — Turn-aware shortest path across drivable streets.
-  - **Dynamic** — Prefers inner/residential corridors while avoiding live traffic jams and reported road hazards.
-  - **Fastest** — Side-by-side comparison of Shortest vs. Dynamic routes using live two-wheeler travel times.
-- **Turn-by-Turn Navigation:** Live map-matched rider marker, turn banner with upcoming maneuver preview, ETA/speedometer HUD, automatic rerouting, and Android text-to-speech voice guidance.
-- **Background Navigation & Picture-in-Picture (PiP):** Native Android foreground location service keeps tracking with a persistent notification, and touching Home during a trip shrinks the map into a compact floating PiP window.
-- **Crowd-Reported Incidents:** Report and verify crashes, slowdowns, construction, lane closures, hazards, and flooded roads on the route.
+1. Open the **[Latest Release](https://github.com/itsgeneric/BLRMap_Prototype/releases/latest)** page and download the `.apk` file on your Android phone.
+2. Open the downloaded file and allow **Install unknown apps** if prompted.
+3. When you first launch **BLRMap**, allow **Location** access (and **Notifications** when starting a ride so turn alerts work in the background).
 
 ---
 
-## Project Structure
+## How to Use
 
-```text
-app/  components/  hooks/  lib/     # Next.js 15 web & mobile UI
-android/                            # Capacitor 8 Android project (native GPS service & PiP)
-api_server.py                       # FastAPI server
-core/                               # Configuration & road-class weights
-routing/                            # Graph loader, turn-aware A*, snapping, blacklisting
-services/                           # Google Places, Routes & Roads integration
-database/                           # MongoDB persistence (journeys & incidents)
-tests/                              # Backend (Python), app (Node), and UI E2E tests
-```
+### 1. Pick Your Start & Destination
+- **Search:** Type any landmark, street, or area in the search bars, or tap the **GPS** button to use **My Location**.
+- **Press & Hold on the Map:** Touch and hold anywhere on the map to drop a pin, then choose **Directions** or **Start here**. (A regular tap or swipe will never accidentally select a place.)
 
----
+### 2. Choose a Route Mode
+- **Shortest:** Takes the most direct route to your destination.
+- **Dynamic:** Tailored for two-wheelers — avoids heavy main-road congestion where possible, prefers smoother inner streets, and steers around live traffic jams and reported road hazards.
+- **Fastest:** Compares **Shortest** and **Dynamic** side by side with live travel times so you can pick the quickest ride.
 
-## Setup & Running
+### 3. Ride with Turn-by-Turn Guidance
+- Tap **Start** to begin live navigation:
+  - **Next-Turn Banner & Voice:** Shows the upcoming turn, distance remaining, and next maneuver, with spoken voice instructions (tap the speaker icon anytime to mute or unmute).
+  - **Live Speed & ETA:** Displays your current speed, estimated arrival time, and remaining distance.
+  - **Automatic Rerouting:** If you take a different turn, BLRMap automatically recalculates from your current position.
+  - **Light & Dark Map:** Switch map themes anytime with the Sun/Moon button, or tap the Compass / **Re-center** button to snap back to your position.
 
-### 1. Environment Variables (`.env`)
+### 4. Picture-in-Picture (Floating Mini-Map) & Background Mode
+- **Floating Window (PiP):** While navigating, press the **Home** button (or swipe Home) to shrink BLRMap into a compact floating window showing your live map, next turn, ETA, and speed while you check another app. Tap the floating window to expand back to full screen.
+- **Lock Screen & Notifications:** Even if you switch away or lock your screen, GPS tracking and next-turn notifications continue running — with a quick **End trip** button right inside the notification.
 
-| Variable | Purpose |
-| :--- | :--- |
-| `GOOGLE_PLACES_API_KEY` | Place search |
-| `GOOGLE_MAPS_API_KEY` | Google Routes API (live traffic & approaches) |
-| `GOOGLE_ROADS_API_KEY` | Google Roads API (optional; falls back to Maps key) |
-| `MONGODB_URI` | Optional MongoDB connection for journeys & incidents |
-| `NEXT_PUBLIC_GOOGLE_MAPS_KEY` | Google Maps JS SDK key for the client |
-| `NEXT_PUBLIC_API_BASE` | Backend URL used by the app (e.g. `http://<host>:8000`) |
-
-### 2. Backend
-
-```bash
-python -m venv venv
-source venv/bin/activate            # Windows: venv\Scripts\activate
-pip install -r requirements.txt
-python api_server.py --no-reload    # Starts FastAPI on port 8000 (/docs)
-```
-
-### 3. Web App
-
-```bash
-npm install
-npm run dev                         # http://localhost:3000
-```
-
-### 4. Android APK
-
-```bash
-npm run build
-npx cap sync android
-cd android
-./gradlew assembleDebug             # Windows: .\gradlew.bat assembleDebug
-# Output: android/app/build/outputs/apk/debug/app-debug.apk
-```
-
-### 5. Tests
-
-```bash
-python -m unittest discover -s tests -t .
-node --test "tests/frontend/*.test.ts"
-```
+### 5. Report Road Hazards
+- Tap the warning icon while navigating to alert other riders about **Crashes**, **Slowdowns**, **Construction**, **Lane Closures**, **Objects on Road**, or **Flooded Roads**.
+- When passing a reported hazard, you can also confirm whether it is still there.
 
 ---
 
-## Citation
+## Research Citation
 
 ```bibtex
 @misc{two_wheeler_routing_bengaluru2026,
