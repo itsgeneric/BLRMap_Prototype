@@ -68,9 +68,13 @@ const MAP_ID = process.env.NEXT_PUBLIC_GOOGLE_MAP_ID || 'ee3c7f039aa26cded2f28d0
 const DEFAULT_TILT = MAP_ID === 'DEMO_MAP_ID' ? 0 : 45;
 const NAV_TILT_DEG = Math.min(60, Math.max(0, Number(process.env.NEXT_PUBLIC_NAV_TILT ?? DEFAULT_TILT)));
 
-const GOOGLE_MAPS_API_KEY =
-  process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY ||
-  'AIzaSyDMeViVgIxe2EueO72GXA60D13o1ra-6yQ';
+// Google Maps JavaScript API key. It is read only from NEXT_PUBLIC_GOOGLE_MAPS_KEY in .env, which Next.js inlines at build time
+// (`npm run build`). Never commit a key: use a key restricted to the Maps JavaScript, Places, Routes and Directions APIs and to the
+// app's origin (http://localhost/* in the Android app).
+const GOOGLE_MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY || '';
+if (!GOOGLE_MAPS_API_KEY && typeof window !== 'undefined') {
+  console.error('BLRMap: NEXT_PUBLIC_GOOGLE_MAPS_KEY is not set; add it to .env and rebuild. The map cannot load without it.');
+}
 
 // ─────────────────────────────────────────────────────────────────
 // Zoom-adaptive stroke weights — mirrors Google Maps route rendering

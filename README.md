@@ -73,6 +73,8 @@ compiled file. Both files are git-ignored.
 
 ### 1. Environment Variables (`.env`)
 
+Copy `.env.example` to `.env` and fill it in. Never commit API keys: use one Google key for the server (restricted to its IP address) and a separate one for the app (restricted to the app's origin), each limited to the APIs it needs.
+
 | Variable | Purpose |
 | :--- | :--- |
 | `DATA_DIR` | Folder with the map data, relative to the project root (default `Data Assets`) |
