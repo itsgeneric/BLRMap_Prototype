@@ -71,6 +71,7 @@ Thumbs.db
 .next/
 edge_blacklist.json
 bengaluru_graph.pkl
+bengaluru_graph.smart.pkl
 out/
 *.apk
 

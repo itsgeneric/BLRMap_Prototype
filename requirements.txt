@@ -1,14 +1,14 @@
-# Backend packages:  pip install -r requirements.txt
-fastapi
-uvicorn
+# Backend packages (Python 3.11+):  pip install -r requirements.txt
+fastapi>=0.115
+uvicorn>=0.30
 osmnx>=2.0
 networkx>=3.2
-shapely
-numpy
-scipy          # search landmarks
-scikit-learn   # nearest-node lookups
-httpx
-python-dotenv
-pydantic
-motor          # MongoDB, optional at run time
-pymongo
+shapely>=2.0
+numpy>=1.26
+scipy>=1.11          # search landmarks
+scikit-learn>=1.4    # nearest-node lookups
+httpx>=0.27
+python-dotenv>=1.0
+pydantic>=2.0
+motor>=3.3           # MongoDB, optional at run time
+pymongo>=4.6

@@ -42,6 +42,89 @@
 
 ---
 
+## Requirements
+
+| Tool | Version | Needed for |
+| :--- | :--- | :--- |
+| Python | 3.11+ (tested on 3.13) | Backend (`requirements.txt`) |
+| Node.js | 22+ (Capacitor 8 CLI requires it) | Web app and Android sync |
+| JDK | 21 (e.g. [Eclipse Temurin 21](https://adoptium.net/)) | Android build |
+| Android SDK | Platform 36, Build-Tools 36, Platform-Tools | Android build (`compileSdk`/`targetSdk` 36, `minSdk` 24) |
+| Gradle | 8.14.3, downloaded by the wrapper (`gradlew`) | Android build |
+
+Android Studio installs the JDK and SDK for you. Without it, install a JDK 21 and the
+[Android command-line tools](https://developer.android.com/studio#command-line-tools-only), then:
+
+```bash
+sdkmanager --licenses
+sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+```
+
+### Map Data
+
+The road graph is too large for Git and is not in the repository. Put `bengaluru_roads_extended.graphml` in the
+folder named by `DATA_DIR` (default `Data Assets/`; set `DATA_DIR=.` to use the project root). On first start
+the backend compiles it into `bengaluru_graph.smart.pkl` next to it (a few minutes, once); later starts load the
+compiled file. Both files are git-ignored.
+
+---
+
+## Setup & Running
+
+### 1. Environment Variables (`.env`)
+
+| Variable | Purpose |
+| :--- | :--- |
+| `DATA_DIR` | Folder with the map data, relative to the project root (default `Data Assets`) |
+| `GOOGLE_PLACES_API_KEY` | Place search |
+| `GOOGLE_MAPS_API_KEY` | Google Routes API (live traffic & approaches) |
+| `GOOGLE_ROADS_API_KEY` | Google Roads API (optional; falls back to Maps key) |
+| `MONGODB_URI` | Optional MongoDB connection for journeys & incidents |
+| `NEXT_PUBLIC_GOOGLE_MAPS_KEY` | Google Maps JS SDK key for the client |
+| `NEXT_PUBLIC_API_BASE` | Backend URL used by the app (e.g. `http://<host>:8000`); baked in at build time. If unset, the hosted Azure backend is used |
+
+### 2. Backend
+
+```bash
+python -m venv venv
+source venv/bin/activate            # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+python api_server.py --no-reload    # Starts FastAPI on port 8000 (/docs)
+```
+
+### 3. Web App
+
+```bash
+npm install
+npm run dev                         # http://localhost:3000
+```
+
+### 4. Android APK
+
+Point Gradle at your SDK and JDK first: set `ANDROID_HOME` (or create `android/local.properties` with
+`sdk.dir=<path to Android SDK>`) and set `JAVA_HOME` to the JDK 21 folder.
+
+```bash
+npm run build                       # static export to out/ (NEXT_PUBLIC_API_BASE is inlined here)
+npx cap sync android
+cd android
+./gradlew assembleDebug             # Windows: .\gradlew.bat assembleDebug
+# Output: android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+If the wrapper times out downloading Gradle, download
+`https://services.gradle.org/distributions/gradle-8.14.3-all.zip` yourself and place it in the folder it created under
+`~/.gradle/wrapper/dists/gradle-8.14.3-all/<hash>/`, then run the build again.
+
+### 5. Tests
+
+```bash
+python -m unittest discover -s tests -t .
+node --test "tests/frontend/*.test.ts"
+```
+
+---
+
 ## Research Citation
 
 ```bibtex
