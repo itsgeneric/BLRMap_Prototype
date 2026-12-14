@@ -54,6 +54,8 @@ export interface MapContainerProps {
   onToggleTheme?: () => void;
   /** while navigating, the turn coming up: drawn as an arrow on the route */
   turnPoint?: { lat: number; lng: number } | null;
+  /** true when displayed inside Android's floating Picture-in-Picture window */
+  isInPip?: boolean;
 }
 
 // The project's styled Map ID (Google Cloud Console > Map Management): a vector map whose style has no 3D buildings, so the camera can
@@ -293,9 +295,11 @@ function GoogleMapInner({
   activeIncidents = [],
   displayPosition = null,
   navHeading = null,
+  /** switches the light and dark map */
   onToggleTheme,
   turnPoint = null,
   routePoint = null,
+  isInPip = false,
   droppedPin = null,
   onLongPress,
   onSelectOrigin,
@@ -770,6 +774,17 @@ function GoogleMapInner({
     return () => window.removeEventListener('recenter-map', handleGlobalRecenter);
   }, [recenterCamera]);
 
+  // Re-center camera cleanly after entering or leaving Picture-in-Picture (layout resize)
+  useEffect(() => {
+    if (!map) return;
+    const timer = setTimeout(() => {
+      if (liveRef.current.isNavigating && liveRef.current.following) {
+        recenterCamera();
+      }
+    }, 100);
+    return () => clearTimeout(timer);
+  }, [map, isInPip, recenterCamera]);
+
   // Press-and-hold drops a pin (like Google Maps). A plain tap or a drag does NOTHING, so touching the map around can no longer
   // select places by accident. Touch is handled at the DOM level (the position is converted with the map's own projection, which
   // stays exact when the map is rotated); the mouse uses the map's events. Never while navigating.
@@ -1003,12 +1018,12 @@ function GoogleMapInner({
           zIndex={50}
         >
           <div className="flex flex-col items-center pointer-events-none select-none">
-            {destination.name && (
+            {destination.name && !isInPip && (
               <div className="mb-1 max-w-[180px] truncate px-2.5 py-0.5 bg-slate-900/95 text-rose-400 text-[11px] font-semibold font-sans rounded-full shadow-lg border border-slate-700/90 whitespace-nowrap">
                 {destination.name}
               </div>
             )}
-            <Pin background="#EA4335" borderColor="#B31412" glyphColor="#FFFFFF" scale={1.2} />
+            <Pin background="#EA4335" borderColor="#B31412" glyphColor="#FFFFFF" scale={isInPip ? 0.9 : 1.2} />
           </div>
         </AdvancedMarker>
       )}
@@ -1043,61 +1058,64 @@ function GoogleMapInner({
        * Single container so they always align together and reposition as one unit.
        * Compass is ALWAYS visible — allows user to see/reset north at any time.
        * Recenter is hidden during navigation (NavigationFooter has its own).
+       * Hidden inside Picture-in-Picture so the mini-map stays unobstructed.
        */}
-      <div
-        ref={containerRef}
-        style={{ bottom: buttonStackBottom }}
-        className="fixed right-4 sm:right-6 z-[1001] flex flex-col items-center gap-2 transition-all duration-300 pointer-events-auto"
-        onMouseDown={(e) => e.stopPropagation()}
-        onTouchStart={(e) => e.stopPropagation()}
-      >
-        {/* ── Light / dark map ── */}
-        {onToggleTheme && (
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleTheme();
-            }}
-            title={theme === 'dark' ? 'Switch to light map' : 'Switch to dark map'}
-            aria-label={theme === 'dark' ? 'Switch to light map' : 'Switch to dark map'}
-            className="w-11 h-11 sm:w-10 sm:h-10 bg-[#0f172a] hover:bg-slate-800 active:scale-90 border border-slate-700/80 rounded-full shadow-2xl flex items-center justify-center cursor-pointer"
-          >
-            {theme === 'dark' ? <Sun className="w-5 h-5 text-amber-400" /> : <Moon className="w-5 h-5 text-sky-400" />}
-          </button>
-        )}
+      {!isInPip && (
+        <div
+          ref={containerRef}
+          style={{ bottom: buttonStackBottom }}
+          className="fixed right-4 sm:right-6 z-[1001] flex flex-col items-center gap-2 transition-all duration-300 pointer-events-auto"
+          onMouseDown={(e) => e.stopPropagation()}
+          onTouchStart={(e) => e.stopPropagation()}
+        >
+          {/* ── Light / dark map ── */}
+          {onToggleTheme && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleTheme();
+              }}
+              title={theme === 'dark' ? 'Switch to light map' : 'Switch to dark map'}
+              aria-label={theme === 'dark' ? 'Switch to light map' : 'Switch to dark map'}
+              className="w-11 h-11 sm:w-10 sm:h-10 bg-[#0f172a] hover:bg-slate-800 active:scale-90 border border-slate-700/80 rounded-full shadow-2xl flex items-center justify-center cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-5 h-5 text-amber-400" /> : <Moon className="w-5 h-5 text-sky-400" />}
+            </button>
+          )}
 
-        {/* ── Compass "N" Button — always visible ── */}
-        {(isNavigating || Math.abs(mapHeading) >= 1) && (
-          <CompassButton mapHeading={mapHeading} compassMode={compassMode} onToggle={handleCompassToggle} />
-        )}
+          {/* ── Compass "N" Button — always visible ── */}
+          {(isNavigating || Math.abs(mapHeading) >= 1) && (
+            <CompassButton mapHeading={mapHeading} compassMode={compassMode} onToggle={handleCompassToggle} />
+          )}
 
-        {/* ── Recenter / GPS Button — hidden during navigation ── */}
-        {!isNavigating && (
-          <button
-            type="button"
-            onClick={handleRecenterClick}
-            onMouseDown={(e) => e.stopPropagation()}
-            onTouchStart={(e) => e.stopPropagation()}
-            title="Re-center on my location"
-            className="w-11 h-11 sm:w-10 sm:h-10 bg-[#0f172a] hover:bg-slate-800 active:scale-90 text-sky-400 border border-slate-700/80 rounded-full shadow-2xl transition-all flex items-center justify-center cursor-pointer"
-          >
-            {locating ? (
-              <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-            ) : (
-              /* Custom GPS target / crosshair icon */
-              <svg width="20" height="20" viewBox="0 0 22 22" fill="none">
-                <circle cx="11" cy="11" r="8" stroke="#38bdf8" strokeWidth="1.5" />
-                <circle cx="11" cy="11" r="3" fill="#38bdf8" />
-                <line x1="11" y1="1" x2="11" y2="5" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
-                <line x1="11" y1="17" x2="11" y2="21" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
-                <line x1="1" y1="11" x2="5" y2="11" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
-                <line x1="17" y1="11" x2="21" y2="11" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
-              </svg>
-            )}
-          </button>
-        )}
-      </div>
+          {/* ── Recenter / GPS Button — hidden during navigation ── */}
+          {!isNavigating && (
+            <button
+              type="button"
+              onClick={handleRecenterClick}
+              onMouseDown={(e) => e.stopPropagation()}
+              onTouchStart={(e) => e.stopPropagation()}
+              title="Re-center on my location"
+              className="w-11 h-11 sm:w-10 sm:h-10 bg-[#0f172a] hover:bg-slate-800 active:scale-90 text-sky-400 border border-slate-700/80 rounded-full shadow-2xl transition-all flex items-center justify-center cursor-pointer"
+            >
+              {locating ? (
+                <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+              ) : (
+                /* Custom GPS target / crosshair icon */
+                <svg width="20" height="20" viewBox="0 0 22 22" fill="none">
+                  <circle cx="11" cy="11" r="8" stroke="#38bdf8" strokeWidth="1.5" />
+                  <circle cx="11" cy="11" r="3" fill="#38bdf8" />
+                  <line x1="11" y1="1" x2="11" y2="5" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
+                  <line x1="11" y1="17" x2="11" y2="21" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
+                  <line x1="1" y1="11" x2="5" y2="11" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
+                  <line x1="17" y1="11" x2="21" y2="11" stroke="#38bdf8" strokeWidth="1.5" strokeLinecap="round" />
+                </svg>
+              )}
+            </button>
+          )}
+        </div>
+      )}
     </>
   );
 }

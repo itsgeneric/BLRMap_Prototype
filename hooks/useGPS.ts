@@ -3,6 +3,12 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { GPSPosition } from '@/lib/types';
 import { createSpeedEstimator } from '@/lib/gpsSpeed';
+import { onNativeFix, nativeFixIsFresh } from '@/lib/background';
+
+interface PositionReading {
+  coords: { latitude: number; longitude: number; accuracy: number; speed: number | null; heading: number | null };
+  timestamp: number;
+}
 
 interface UseGPSOptions {
   enableCompass?: boolean;
@@ -100,6 +106,64 @@ export function useGPS(options: UseGPSOptions = { enableCompass: true }) {
     };
   }, [options.enableCompass, updateSmoothedHeading]);
 
+  // Every position goes through here, from the web view's GPS or, during a trip, from the native background service.
+  const applyPosition = useCallback((pos: PositionReading) => {
+    setIsLocating(false);
+    setError(null);
+    setPermissionState('granted');
+
+    let heading = pos.coords.heading;
+    if (heading === null || isNaN(heading)) {
+      if (prevCoords.current) {
+        const dlat = pos.coords.latitude - prevCoords.current.lat;
+        const dlng = pos.coords.longitude - prevCoords.current.lng;
+        if (Math.abs(dlat) > 0.00002 || Math.abs(dlng) > 0.00002) {
+          heading = (Math.atan2(dlng, dlat) * 180 / Math.PI + 360) % 360;
+        }
+      }
+    }
+
+    // Speed: the phone's own value when it gives one; otherwise worked out from movement (see lib/gpsSpeed.ts)
+    const derived = speedEstimator.current.push({
+      lat: pos.coords.latitude,
+      lng: pos.coords.longitude,
+      accuracy: pos.coords.accuracy,
+      timestamp: pos.timestamp,
+    });
+    const speed = pos.coords.speed !== null && pos.coords.speed >= 0 ? pos.coords.speed : derived;
+
+    prevCoords.current = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+
+    const currentPos: GPSPosition = {
+      lat: Number(pos.coords.latitude.toFixed(6)),
+      lng: Number(pos.coords.longitude.toFixed(6)),
+      heading: heading !== null && !isNaN(heading) ? Math.round(heading) : deviceHeadingRef.current,
+      speed,
+      accuracy: pos.coords.accuracy,
+      timestamp: pos.timestamp,
+    };
+
+    setGpsPosition(currentPos);
+  }, []);
+
+  // While a trip runs in the Android app, positions come from the native service, which keeps going in the background.
+  useEffect(
+    () =>
+      onNativeFix((fix) =>
+        applyPosition({
+          coords: {
+            latitude: fix.latitude,
+            longitude: fix.longitude,
+            accuracy: fix.accuracy,
+            speed: fix.speed ?? null,
+            heading: fix.heading ?? null,
+          },
+          timestamp: fix.time,
+        })
+      ),
+    [applyPosition]
+  );
+
   // Single Hardware GPS Watcher (Runs continuously — NOT torn down on compass change)
   useEffect(() => {
     if (typeof window === 'undefined' || !('geolocation' in navigator)) {
@@ -118,42 +182,9 @@ export function useGPS(options: UseGPSOptions = { enableCompass: true }) {
 
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
-        setIsLocating(false);
-        setError(null);
-        setPermissionState('granted');
-
-        let heading = pos.coords.heading;
-        if (heading === null || isNaN(heading)) {
-          if (prevCoords.current) {
-            const dlat = pos.coords.latitude - prevCoords.current.lat;
-            const dlng = pos.coords.longitude - prevCoords.current.lng;
-            if (Math.abs(dlat) > 0.00002 || Math.abs(dlng) > 0.00002) {
-              heading = (Math.atan2(dlng, dlat) * 180 / Math.PI + 360) % 360;
-            }
-          }
-        }
-
-        // Speed: the phone's own value when it gives one; otherwise worked out from movement (see lib/gpsSpeed.ts)
-        const derived = speedEstimator.current.push({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy,
-          timestamp: pos.timestamp,
-        });
-        const speed = pos.coords.speed !== null && pos.coords.speed >= 0 ? pos.coords.speed : derived;
-
-        prevCoords.current = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-
-        const currentPos: GPSPosition = {
-          lat: Number(pos.coords.latitude.toFixed(6)),
-          lng: Number(pos.coords.longitude.toFixed(6)),
-          heading: heading !== null && !isNaN(heading) ? Math.round(heading) : deviceHeadingRef.current,
-          speed,
-          accuracy: pos.coords.accuracy,
-          timestamp: pos.timestamp,
-        };
-
-        setGpsPosition(currentPos);
+        // during a trip the native service is the source; the web view's readings are the fallback if it goes quiet
+        if (nativeFixIsFresh()) return;
+        applyPosition(pos);
       },
       (err) => {
         setIsLocating(false);
@@ -174,7 +205,7 @@ export function useGPS(options: UseGPSOptions = { enableCompass: true }) {
     return () => {
       navigator.geolocation.clearWatch(watchId);
     };
-  }, []); // Intentionally empty dependency array: keeps GPS watch active permanently
+  }, [applyPosition]); // stable, so the GPS watch stays active permanently
 
   // Effective Heading:
   // When rider is moving (> 1.5 m/s or > 5 km/h), GPS motion course is used.

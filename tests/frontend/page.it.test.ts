@@ -600,3 +600,122 @@ test('rerouting a Dynamic ride shows the quick route first, then the Dynamic one
   assert.equal(spoken().filter((s) => s === 'New route found').length, 1);
   assert.equal(map().isNavigating, true);
 });
+
+// ------------------------------------------------------------------ in the background (only the native service reports)
+const nav = () => (globalThis as any).__nav;
+const calls = (kind: string) => nav().calls.filter((c: any) => c[0] === kind).map((c: any) => c[1]);
+/** one reading from the native service, `along` metres down the route; the web view's own GPS stays silent */
+function backgroundRide(along: number, { off = 0, seconds = 5, speed = 8 } = {}) {
+  clock.advance(seconds * 1000);
+  gpsTime += seconds * 1000;
+  const p = at(along, off);
+  nav().emit('location', { latitude: p.latitude, longitude: p.longitude, accuracy: 5, speed, heading: along <= 600 ? 0 : 90, time: gpsTime });
+}
+async function startBackgroundTrip() {
+  nav() && (nav().calls = []);
+  await startTrip();
+  await until(() => calls('start').length === 1, 'the background service');
+  (globalThis as any).document.hidden = true;
+}
+const endHidden = () => ((globalThis as any).document.hidden = false);
+
+test('in the background: position, banner, voice, notification and arrival all carry on', async () => {
+  await startBackgroundTrip();
+  for (let a = 40; a <= 440; a += 40) backgroundRide(a);
+  await sleep(30);
+  assert.ok(Math.abs(footer().remainingMeters - 760) < 40, `got ${footer().remainingMeters}`);
+  assert.ok(Math.abs(map().displayPosition.lat - north(440)) < 0.0003, 'the marker is where the rider is');
+  await until(() => calls('update').some((n: any) => /Turn right/.test(n.title)), 'the turn in the notification');
+  for (let a = 460; a <= 600; a += 20) backgroundRide(a, { seconds: 3 });
+  await until(() => spoken().includes('Turn right'), 'the spoken turn');
+  for (let a = 640; a <= 1160; a += 40) backgroundRide(a);
+  for (const a of [1180, 1198]) backgroundRide(a);
+  await until(() => props('ArrivalModal').summary, 'arrival');
+  await until(() => calls('stop').length === 1, 'the service to stop');
+  assert.deepEqual(calls('stop')[0], { title: 'You have arrived', text: 'Work' });
+  assert.equal(calls('start').length, 1, 'one service for the whole trip');
+  endHidden();
+});
+
+test('in the background: leaving the route still reroutes, from the right place', async () => {
+  await startBackgroundTrip();
+  backgroundRide(50);
+  backgroundRide(100);
+  backend.requests.length = 0;
+  for (let i = 0; i < 4; i++) backgroundRide(150, { off: 150 + i * 10, seconds: 3 });
+  await until(() => backend.routeRequests().length === 1, 'a reroute request');
+  assert.ok(Math.abs(Number(backend.routeRequests()[0].query.from_lng) - at(150, 170).longitude) < 0.0008);
+  await until(() => spoken().includes('New route found'), 'the new route');
+  assert.ok(calls('update').some((n: any) => n.title === 'Rerouting…'));
+  assert.equal(calls('stop').length, 0);
+  endHidden();
+});
+
+test('a late web view reading cannot move the rider backwards while the service is reporting', async () => {
+  await startBackgroundTrip();
+  for (let a = 40; a <= 400; a += 40) backgroundRide(a);
+  await sleep(20);
+  const before = footer().remainingMeters;
+  browser.gps.emit({ ...at(0, 0), speed: 8, accuracy: 5 }, gpsTime + 1000);
+  await sleep(20);
+  assert.equal(footer().remainingMeters, before);
+  endHidden();
+});
+
+test('"End trip" on the notification ends the trip and stops the service', async () => {
+  await startBackgroundTrip();
+  backgroundRide(100);
+  nav().emit('endRequested', {});
+  await until(() => !map().isNavigating, 'navigation to end');
+  await until(() => calls('stop').length === 1, 'the service to stop');
+  assert.deepEqual(calls('stop')[0], {}, 'no "arrived" message');
+  endHidden();
+});
+
+test('ending in the app stops the service, and the next trip starts it again', async () => {
+  await startBackgroundTrip();
+  footer().onEndNavigation();
+  await until(() => calls('stop').length === 1, 'stop');
+  panel().onStartNavigation();
+  await until(() => calls('start').length === 2, 'a second start');
+  endHidden();
+});
+
+test('a blocked notification is explained once navigation has started', async () => {
+  nav() && (nav().notifications = false);
+  await startTrip();
+  await until(() => toasts().some((t) => /Allow notifications/.test(t.text)), 'the hint');
+  assert.equal(map().isNavigating, true);
+  nav().notifications = true;
+});
+
+// ------------------------------------------------------------------ Picture-in-Picture (PiP)
+const pip = () => (globalThis as any).__pip;
+
+test('Picture-in-Picture is enabled only while navigating and switches to compact PiP UI when active', async () => {
+  pip().emit('modeChanged', { active: false });
+  pip().calls = [];
+  await startTrip();
+  await until(() => pip().enabled === true, 'PiP enabled during navigation');
+  assert.equal(map().isInPip, false);
+
+  // User presses Home -> Android puts the activity into PiP floating window
+  pip().emit('modeChanged', { active: true });
+  await until(() => map().isInPip === true, 'map notified of PiP');
+  assert.ok(el('PipOverlay'), 'compact PiP HUD is shown');
+  assert.equal(el('TurnByTurnBanner'), null, 'full turn banner is hidden in PiP');
+  assert.equal(el('NavigationFooter'), null, 'full footer is hidden in PiP');
+  assert.equal(el('IncidentReportModal'), null, 'incident report button is hidden in PiP');
+  assert.equal(el('ToastContainer'), null, 'toasts are hidden in PiP');
+
+  // Arrival while in PiP shows compact arrival instead of overflowing modal, then full modal on expand
+  ride(1198);
+  await until(() => props('PipOverlay')?.tripSummary, 'arrival recorded while in PiP');
+  assert.equal(el('ArrivalModal'), null, 'full modal waits until expanded');
+  await until(() => pip().enabled === false, 'PiP auto-enter disabled after arrival');
+
+  // User taps Expand -> returns to full screen with ArrivalModal
+  pip().emit('modeChanged', { active: false });
+  await until(() => map().isInPip === false, 'map exited PiP');
+  await until(() => props('ArrivalModal')?.summary, 'full arrival modal restored on expand');
+});

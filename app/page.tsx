@@ -17,6 +17,9 @@ import { createLatest } from '@/lib/latest';
 import { applyPinAction, PinAction } from '@/lib/pinActions';
 import { haversineMeters, pathLengthMeters } from '@/lib/geo';
 import { keepScreenOn } from '@/lib/keepAwake';
+import { startBackground, updateBackground, stopBackground } from '@/lib/background';
+import { setPipEnabled, onPipModeChange } from '@/lib/pip';
+import { navNotice } from '@/lib/navNotification';
 import { buildRoute, projectOnRoute } from '@/lib/mapMatching';
 import { CONTINUE_BEYOND_M } from '@/lib/instructions';
 import { useGPS } from '@/hooks/useGPS';
@@ -34,6 +37,7 @@ import { ToastContainer } from '@/components/UI/Toast';
 import { ArrivalModal } from '@/components/Navigation/ArrivalModal';
 import { IncidentReportModal } from '@/components/Navigation/IncidentReportModal';
 import { PlaceSheet } from '@/components/Navigation/PlaceSheet';
+import { PipOverlay } from '@/components/Navigation/PipOverlay';
 import { Loader2, Bike } from 'lucide-react';
 
 // Dynamic SSR-disabled GoogleMapContainer
@@ -91,6 +95,7 @@ export default function NavigationApp() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [tripSummary, setTripSummary] = useState<TripSummary | null>(null);
   const [activeIncidents, setActiveIncidents] = useState<RoadIncident[]>([]);
+  const [isInPip, setIsInPip] = useState(false);
 
   const routeAbortControllerRef = useRef<AbortController | null>(null);
   // "Latest request wins": only the newest route request may change the screen (see lib/latest.ts)
@@ -104,6 +109,8 @@ export default function NavigationApp() {
   const tripStartTimeRef = useRef<number>(0);
   const activeJourneyIdRef = useRef<string | null>(null);
   const reroutedRef = useRef(false); // this trip replaced the planned route (or is trying to)
+  const arrivedAtRef = useRef<string | null>(null); // where this trip arrived, for the last notification
+  const endTripRef = useRef<() => void>(() => {}); // "End trip" on the notification
   const cancelRerouteRef = useRef<(() => void) | null>(null);
   // Stable ref so onRerouteNeeded can call rerouteFromPosition even before it's defined
   const rerouteFromPositionRef = useRef<((lat: number, lng: number) => void) | null>(null);
@@ -215,6 +222,7 @@ export default function NavigationApp() {
     },
     onArrival: ({ travelledMeters }) => {
       if (reroutedRef.current) cancelRerouteRef.current?.();
+      arrivedAtRef.current = destination?.name || 'Destination';
       const timeTakenSec = Math.max(1, Math.round((Date.now() - tripStartTimeRef.current) / 1000));
       // distance actually travelled (counted along the route, so rerouting and GPS jitter do not distort it)
       const distKm = travelledMeters > 50 ? travelledMeters / 1000 : routeData?.distance_km || 0;
@@ -258,6 +266,42 @@ export default function NavigationApp() {
     remainingM: remainingMeters || routeTotalM,
     gpsPosition: realGpsPosition,
   });
+
+  // Navigation carries on in the background: the native service runs for exactly as long as the trip does.
+  useEffect(() => {
+    if (!isNavigating) return;
+    arrivedAtRef.current = null;
+    void startBackground(
+      { title: 'Navigating', text: '' },
+      { onEnd: () => endTripRef.current(), onProblem: (message) => addToast(message, 'warning', 8000) }
+    ).then((visible) => {
+      if (!visible) addToast('Allow notifications to see the next turn while the app is in the background.', 'info', 7000);
+    });
+    return () => {
+      const arrived = arrivedAtRef.current;
+      void stopBackground(arrived ? { title: 'You have arrived', text: arrived } : undefined);
+    };
+  }, [isNavigating, addToast]);
+
+  // The notification follows the turn banner.
+  const notice = navNotice({
+    rerouting: isRerouting,
+    maneuver: currentManeuver,
+    distanceToManeuverM: distanceToManeuverMeters,
+    currentRoadName,
+    remainingS: trip.remainingS,
+    remainingM: remainingMeters || routeTotalM,
+    arrivalMs: trip.arrivalMs,
+  });
+  useEffect(() => {
+    if (isNavigating) void updateBackground({ title: notice.title, text: notice.text });
+  }, [isNavigating, notice.title, notice.text]);
+
+  // Picture-in-Picture (PiP): enable floating window on Home press during a trip, and listen for window transitions.
+  useEffect(() => onPipModeChange(setIsInPip), []);
+  useEffect(() => {
+    void setPipEnabled(isNavigating);
+  }, [isNavigating]);
 
   // The route starts and ends on the nearest road. When that is far from a pin, say so instead of leaving the rider to
   // wonder why the line stops short.
@@ -615,6 +659,8 @@ export default function NavigationApp() {
     }
   }, [stopNavigation, cancelPendingReroute, loadRoute]);
 
+  endTripRef.current = handleEndNavigation;
+
   const handleRecenter = useCallback(() => {
     setIsFollowingCamera(true);
     if (typeof window !== 'undefined') {
@@ -655,13 +701,13 @@ export default function NavigationApp() {
   return (
     <div className="relative w-screen h-screen h-[100dvh] overflow-hidden flex flex-col font-sans select-none bg-slate-950">
       {/* Toast Notifications */}
-      <ToastContainer toasts={toasts} onDismiss={removeToast} />
+      {!isInPip && <ToastContainer toasts={toasts} onDismiss={removeToast} />}
 
       {/* Arrival Completion Summary Modal */}
-      <ArrivalModal summary={tripSummary} onDone={resetToStart} />
+      {!isInPip && <ArrivalModal summary={tripSummary} onDone={resetToStart} />}
 
       {/* Card for a pin dropped by press-and-hold */}
-      {!isNavigating && (
+      {!isNavigating && !isInPip && (
         <PlaceSheet
           pin={droppedPin}
           resolving={pinResolving}
@@ -672,20 +718,22 @@ export default function NavigationApp() {
       )}
 
       {/* Google Maps-style Incident Reporting Button & Modal */}
-      <IncidentReportModal
-        isNavigating={isNavigating}
-        currentLat={realGpsPosition?.lat ?? origin?.lat ?? routeData?.path?.[0]?.[0]}
-        currentLng={realGpsPosition?.lng ?? origin?.lng ?? routeData?.path?.[0]?.[1]}
-        currentHeading={deviceHeading || realGpsPosition?.heading}
-        currentRoadName={currentRoadName ?? currentManeuver?.road_name}
-        activeIncidents={activeIncidents}
-        onIncidentReported={(newInc) => {
-          setActiveIncidents((prev) => [newInc, ...prev.filter((i) => i.id !== newInc.id)]);
-          addToast(`Reported: ${newInc.title}`, 'success', 3000);
-        }}
-        onIncidentUpdated={refreshIncidents}
-        onReportFailed={() => addToast('Your report could not be sent. Check your connection and try again.', 'warning', 5000)}
-      />
+      {!isInPip && (
+        <IncidentReportModal
+          isNavigating={isNavigating}
+          currentLat={realGpsPosition?.lat ?? origin?.lat ?? routeData?.path?.[0]?.[0]}
+          currentLng={realGpsPosition?.lng ?? origin?.lng ?? routeData?.path?.[0]?.[1]}
+          currentHeading={deviceHeading || realGpsPosition?.heading}
+          currentRoadName={currentRoadName ?? currentManeuver?.road_name}
+          activeIncidents={activeIncidents}
+          onIncidentReported={(newInc) => {
+            setActiveIncidents((prev) => [newInc, ...prev.filter((i) => i.id !== newInc.id)]);
+            addToast(`Reported: ${newInc.title}`, 'success', 3000);
+          }}
+          onIncidentUpdated={refreshIncidents}
+          onReportFailed={() => addToast('Your report could not be sent. Check your connection and try again.', 'warning', 5000)}
+        />
+      )}
 
       {/* Fullscreen Map Canvas */}
       <MapContainer
@@ -721,6 +769,7 @@ export default function NavigationApp() {
         mode={mode}
         isFollowingCamera={isFollowingCamera}
         isNavigating={isNavigating}
+        isInPip={isInPip}
         activeIncidents={activeIncidents}
         droppedPin={droppedPin}
         onLongPress={handleLongPress}
@@ -728,135 +777,152 @@ export default function NavigationApp() {
         onCameraUnlink={() => setIsFollowingCamera(false)}
       />
 
-      {/* Floating Top UI Layer */}
-      <div className="absolute top-2 sm:top-4 left-2 right-2 sm:left-4 sm:right-4 z-20 space-y-2 pointer-events-none safe-top">
-        {/* Top Header Bar with Brand and Mode Selector (hidden while riding: the room goes to the turn banner) */}
-        <div className={`${isNavigating ? 'hidden ' : ''}pointer-events-auto max-w-lg mx-auto w-full space-y-1.5 sm:space-y-2`}>
-          {/* Header Row */}
-          <div className="flex items-center justify-between gap-2 sm:gap-3">
-            {/* Brand Logo Pill */}
-            <div className="bg-[#0f172a]/95 backdrop-blur-md border border-slate-700/80 px-2.5 py-1.5 sm:px-2.5 sm:py-1 rounded-xl sm:rounded-xl flex items-center gap-1.5 text-[11px] sm:text-[11px] font-mono font-bold tracking-widest text-slate-200 shadow-md shrink-0">
-              <Bike className="w-3.5 h-3.5 sm:w-3.5 sm:h-3.5 text-sky-400" />
-              <span>
-                BLR<b className="text-lime-400 font-black">NAV</b>
-              </span>
+      {isInPip ? (
+        <PipOverlay
+          isNavigating={isNavigating}
+          currentManeuver={currentManeuver}
+          distanceToManeuverMeters={distanceToManeuverMeters}
+          currentRoadName={currentRoadName}
+          navState={isRerouting ? 'rerouting' : navState}
+          remainingSeconds={trip.remainingS}
+          arrivalMs={trip.arrivalMs}
+          remainingMeters={remainingMeters || routeTotalM}
+          speedKmh={trip.speedKmh}
+          tripSummary={tripSummary}
+        />
+      ) : (
+        <>
+          {/* Floating Top UI Layer */}
+          <div className="absolute top-2 sm:top-4 left-2 right-2 sm:left-4 sm:right-4 z-20 space-y-2 pointer-events-none safe-top">
+            {/* Top Header Bar with Brand and Mode Selector (hidden while riding: the room goes to the turn banner) */}
+            <div className={`${isNavigating ? 'hidden ' : ''}pointer-events-auto max-w-lg mx-auto w-full space-y-1.5 sm:space-y-2`}>
+              {/* Header Row */}
+              <div className="flex items-center justify-between gap-2 sm:gap-3">
+                {/* Brand Logo Pill */}
+                <div className="bg-[#0f172a]/95 backdrop-blur-md border border-slate-700/80 px-2.5 py-1.5 sm:px-2.5 sm:py-1 rounded-xl sm:rounded-xl flex items-center gap-1.5 text-[11px] sm:text-[11px] font-mono font-bold tracking-widest text-slate-200 shadow-md shrink-0">
+                  <Bike className="w-3.5 h-3.5 sm:w-3.5 sm:h-3.5 text-sky-400" />
+                  <span>
+                    BLR<b className="text-lime-400 font-black">NAV</b>
+                  </span>
+                </div>
+
+                {/* Desktop Mode Selector */}
+                {!isNavigating && (
+                  <div className="hidden sm:flex flex-1 justify-end">
+                    <ModeSelector mode={mode} onSelectMode={setMode} />
+                  </div>
+                )}
+              </div>
+
+              {/* Mobile Mode Selector (Centered responsive tabs) */}
+              {!isNavigating && (
+                <div className="flex sm:hidden justify-center w-full">
+                  <ModeSelector mode={mode} onSelectMode={setMode} />
+                </div>
+              )}
             </div>
 
-            {/* Desktop Mode Selector */}
+            {/* Search Bar Input (When not navigating) */}
             {!isNavigating && (
-              <div className="hidden sm:flex flex-1 justify-end">
-                <ModeSelector mode={mode} onSelectMode={setMode} />
+              <div className="pointer-events-auto">
+                <TopSearchBar
+                  origin={origin}
+                  destination={destination}
+                  activeInput={activeInput}
+                  setActiveInput={setActiveInput}
+                  onSelectOrigin={handleSelectOrigin}
+                  onSelectDestination={handleSelectDestination}
+                  onUseGpsOrigin={handleUseGpsOrigin}
+                  gpsLoading={isLocating}
+                  onSwap={() => {
+                    latestGpsOrigin.current.invalidate();
+                    const temp = origin;
+                    setOrigin(destination);
+                    setDestination(temp);
+                  }}
+                  onClear={() => {
+                    latestGpsOrigin.current.invalidate();
+                    setDroppedPin(null);
+                    setOrigin(null);
+                    setDestination(null);
+                    setRouteData(null);
+                    setActiveInput('origin');
+                    handleEndNavigation();
+                  }}
+                  isNavigating={isNavigating}
+                />
+              </div>
+            )}
+
+            {/* Turn-by-Turn Navigation Header Banner */}
+            {isNavigating && (
+              <div className="pointer-events-auto">
+                <TurnByTurnBanner
+                  currentManeuver={currentManeuver}
+                  nextManeuver={nextManeuver}
+                  distanceToManeuverMeters={distanceToManeuverMeters}
+                  currentRoadName={currentRoadName}
+                  navState={isRerouting ? 'rerouting' : navState}
+                  voiceEnabled={voiceEnabled}
+                  onToggleVoice={() => setVoiceEnabled(!voiceEnabled)}
+                />
               </div>
             )}
           </div>
 
-          {/* Mobile Mode Selector (Centered responsive tabs) */}
-          {!isNavigating && (
-            <div className="flex sm:hidden justify-center w-full">
-              <ModeSelector mode={mode} onSelectMode={setMode} />
+          {/* Floating Bottom Navigation Controls & Drawer */}
+          <div className="pointer-events-none">
+            {isNavigating ? (
+              <div className="pointer-events-auto">
+                <NavigationFooter
+                  remainingSeconds={trip.remainingS}
+                  arrivalMs={trip.arrivalMs}
+                  speedKmh={trip.speedKmh}
+                  remainingMeters={remainingMeters || routeTotalM}
+                  isFollowingCamera={isFollowingCamera}
+                  onRecenter={handleRecenter}
+                  onEndNavigation={handleEndNavigation}
+                />
+              </div>
+            ) : (
+              routeData?.path && routeFor === tripKey(origin, destination, mode) && (
+                <div className="pointer-events-auto">
+                  <BottomActionBar
+                    routeData={routeData}
+                    shortestRouteData={shortestRouteData}
+                    dynamicRouteData={dynamicRouteData}
+                    selectedRouteType={selectedRouteType}
+                    onSelectRouteType={(type) => handleSelectRouteType(type, true)}
+                    mode={mode}
+                    isOriginMyLocation={isOriginMyLocation}
+                    onStartNavigation={handleStartNavigation}
+                    onStartPreview={handleStartPreview}
+                  />
+                </div>
+              )
+            )}
+          </div>
+
+          {/* Rerouting Banner — shown briefly while new route is being calculated */}
+          {isRerouting && (
+            <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 pointer-events-none">
+              <div className="glass-panel-heavy px-5 py-3 rounded-2xl flex items-center gap-3 text-amber-400 font-bold text-xs shadow-2xl border border-amber-500/40 animate-in fade-in zoom-in-95 duration-200">
+                <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
+                <span>Rerouting from your position...</span>
+              </div>
             </div>
           )}
-        </div>
 
-        {/* Search Bar Input (When not navigating) */}
-        {!isNavigating && (
-          <div className="pointer-events-auto">
-            <TopSearchBar
-              origin={origin}
-              destination={destination}
-              activeInput={activeInput}
-              setActiveInput={setActiveInput}
-              onSelectOrigin={handleSelectOrigin}
-              onSelectDestination={handleSelectDestination}
-              onUseGpsOrigin={handleUseGpsOrigin}
-              gpsLoading={isLocating}
-              onSwap={() => {
-                latestGpsOrigin.current.invalidate();
-                const temp = origin;
-                setOrigin(destination);
-                setDestination(temp);
-              }}
-              onClear={() => {
-                latestGpsOrigin.current.invalidate();
-                setDroppedPin(null);
-                setOrigin(null);
-                setDestination(null);
-                setRouteData(null);
-                setActiveInput('origin');
-                handleEndNavigation();
-              }}
-              isNavigating={isNavigating}
-            />
-          </div>
-        )}
-
-        {/* Turn-by-Turn Navigation Header Banner */}
-        {isNavigating && (
-          <div className="pointer-events-auto">
-            <TurnByTurnBanner
-              currentManeuver={currentManeuver}
-              nextManeuver={nextManeuver}
-              distanceToManeuverMeters={distanceToManeuverMeters}
-              currentRoadName={currentRoadName}
-              navState={isRerouting ? 'rerouting' : navState}
-              voiceEnabled={voiceEnabled}
-              onToggleVoice={() => setVoiceEnabled(!voiceEnabled)}
-            />
-          </div>
-        )}
-      </div>
-
-      {/* Floating Bottom Navigation Controls & Drawer */}
-      <div className="pointer-events-none">
-        {isNavigating ? (
-          <div className="pointer-events-auto">
-            <NavigationFooter
-              remainingSeconds={trip.remainingS}
-              arrivalMs={trip.arrivalMs}
-              speedKmh={trip.speedKmh}
-              remainingMeters={remainingMeters || routeTotalM}
-              isFollowingCamera={isFollowingCamera}
-              onRecenter={handleRecenter}
-              onEndNavigation={handleEndNavigation}
-            />
-          </div>
-        ) : (
-          routeData?.path && routeFor === tripKey(origin, destination, mode) && (
-            <div className="pointer-events-auto">
-              <BottomActionBar
-                routeData={routeData}
-                shortestRouteData={shortestRouteData}
-                dynamicRouteData={dynamicRouteData}
-                selectedRouteType={selectedRouteType}
-                onSelectRouteType={(type) => handleSelectRouteType(type, true)}
-                mode={mode}
-                isOriginMyLocation={isOriginMyLocation}
-                onStartNavigation={handleStartNavigation}
-                onStartPreview={handleStartPreview}
-              />
+          {/* Loading Spinner Overlay */}
+          {loading && (
+            <div className="absolute inset-0 bg-slate-950/40 backdrop-blur-xs z-50 flex items-center justify-center pointer-events-none">
+              <div className="glass-panel-heavy px-5 py-3 sm:px-5 sm:py-3 rounded-2xl sm:rounded-2xl flex items-center gap-2.5 sm:gap-3 text-sky-400 font-bold text-xs sm:text-xs shadow-2xl border border-slate-700/80">
+                <Loader2 className="w-4 h-4 sm:w-4 sm:h-4 animate-spin text-sky-400" />
+                <span>Finding optimal Bangalore route...</span>
+              </div>
             </div>
-          )
-        )}
-      </div>
-
-      {/* Rerouting Banner — shown briefly while new route is being calculated */}
-      {isRerouting && (
-        <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 pointer-events-none">
-          <div className="glass-panel-heavy px-5 py-3 rounded-2xl flex items-center gap-3 text-amber-400 font-bold text-xs shadow-2xl border border-amber-500/40 animate-in fade-in zoom-in-95 duration-200">
-            <Loader2 className="w-4 h-4 animate-spin text-amber-400" />
-            <span>Rerouting from your position...</span>
-          </div>
-        </div>
-      )}
-
-      {/* Loading Spinner Overlay */}
-      {loading && (
-        <div className="absolute inset-0 bg-slate-950/40 backdrop-blur-xs z-50 flex items-center justify-center pointer-events-none">
-          <div className="glass-panel-heavy px-5 py-3 sm:px-5 sm:py-3 rounded-2xl sm:rounded-2xl flex items-center gap-2.5 sm:gap-3 text-sky-400 font-bold text-xs sm:text-xs shadow-2xl border border-slate-700/80">
-            <Loader2 className="w-4 h-4 sm:w-4 sm:h-4 animate-spin text-sky-400" />
-            <span>Finding optimal Bangalore route...</span>
-          </div>
-        </div>
+          )}
+        </>
       )}
     </div>
   );
