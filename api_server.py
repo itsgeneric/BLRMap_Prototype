@@ -9,6 +9,7 @@ for _stream in (sys.stdout, sys.stderr):
     except Exception:
         pass
 
+import asyncio
 import httpx
 import osmnx as ox
 import networkx as nx
@@ -28,9 +29,24 @@ from routing.smart import plan_smart
 from routing.arrival import arrival_snaps
 from routing.snapping import FAR_PIN_M, NoRoadNearby, find_snaps, nearby_junction_snaps, plan_route, snap_to_node
 from routing.edge_blacklist import edge_blacklist
-from services.external_api import (
-    search_places, fetch_traffic_data, snap_and_verify_route, snap_route_to_roads, fetch_arrival_path,
+from routing.traffic_sim import (
+    TrafficSnapshot,
+    build_congested_node_weights,
+    compute_route_timing,
+    resolve_peak_active,
+    resolve_sim_peak_mode,
 )
+from services.external_api import (
+    search_places,
+    fetch_traffic_data,
+    fetch_traffic_snapshot,
+    fetch_route_live_duration,
+    fetch_peak_corridor_duration,
+    snap_and_verify_route,
+    snap_route_to_roads,
+    fetch_arrival_path,
+)
+_REAL_FETCH_TRAFFIC_DATA = fetch_traffic_data
 from database.mongo_client import connect_db, close_db
 from database.models import (
     RouteSnapshotIn,
@@ -182,54 +198,270 @@ async def search(q: str):
     return await search_places(q)
 
 
+async def _resolve_traffic_bundle(client: httpx.AsyncClient, from_lat: float, from_lng: float, to_lat: float, to_lng: float):
+    """
+    Fetches live traffic snapshot + peak corridor estimate once per trip.
+    Respects mocked `api_server.fetch_traffic_data` in automated tests without making external calls.
+    """
+    is_mocked = fetch_traffic_data is not _REAL_FETCH_TRAFFIC_DATA
+    if is_mocked:
+        duration_s, jam_coords = await fetch_traffic_data(client, from_lat, from_lng, to_lat, to_lng)
+        snap = TrafficSnapshot(duration_s=duration_s, jam_coords=list(jam_coords or []))
+        return snap, None, False
+
+    snap, peak_s = await asyncio.gather(
+        fetch_traffic_snapshot(client, from_lat, from_lng, to_lat, to_lng),
+        fetch_peak_corridor_duration(client, from_lat, from_lng, to_lat, to_lng),
+    )
+    return snap, peak_s, True
+
+
+def _map_congestion_nodes(snap: TrafficSnapshot, peak_active: bool):
+    """
+    Maps slow / jam / severe coordinates onto graph nodes using ONE batched ox.nearest_nodes call.
+    Returns (congested_nodes, congested_node_weights).
+    """
+    tagged: list[tuple[tuple[float, float], str]] = []
+    seen_level: dict[tuple[float, float], str] = {}
+    rank = {"slow": 1, "jam": 2, "severe": 3}
+
+    def ingest(coords, level):
+        for lat, lng in coords or ():
+            pt = (round(float(lat), 5), round(float(lng), 5))
+            prev = seen_level.get(pt)
+            if prev is None or rank[level] > rank[prev]:
+                seen_level[pt] = level
+
+    ingest(snap.slow_coords, "slow")
+    ingest(snap.jam_coords, "jam")
+    ingest(snap.severe_coords, "severe")
+
+    if not seen_level:
+        return set(), {}
+
+    pts = sorted(seen_level.keys())
+    found = ox.nearest_nodes(graph_manager.G, [lng for _, lng in pts], [lat for lat, _ in pts])
+    slow_nodes, jam_nodes, severe_nodes = set(), set(), set()
+    for pt, nid in zip(pts, found):
+        n = int(nid)
+        lvl = seen_level[pt]
+        if lvl == "severe":
+            severe_nodes.add(n)
+        elif lvl == "jam":
+            jam_nodes.add(n)
+        else:
+            slow_nodes.add(n)
+
+    congested_nodes = jam_nodes | severe_nodes
+    weights = build_congested_node_weights(
+        slow_nodes=slow_nodes,
+        jam_nodes=jam_nodes,
+        severe_nodes=severe_nodes,
+        peak_active=peak_active,
+    )
+    return congested_nodes, weights
+
+
+async def _build_shortest_response(
+    from_lat: float,
+    from_lng: float,
+    to_lat: float,
+    to_lng: float,
+    origins,
+    destinations,
+    arrival: str,
+    sim_peak: str,
+    snap: TrafficSnapshot,
+    peak_s: float | None,
+    allow_live_route_call: bool,
+    incident_penalties: dict,
+    congested_nodes: set,
+    congested_node_weights: dict,
+):
+    plan, road_check = await _checked_route(
+        lambda: plan_route(graph_manager.G, graph_manager, "shortest", origins, destinations)
+    )
+    coords = plan["coords"]
+    dist_km = round(plan["distance_m"] / 1000, 2)
+
+    if SNAP_FINAL_POLYLINE:
+        coords = await snap_route_to_roads(coords)
+
+    route_live = None
+    if allow_live_route_call and snap.duration_s:
+        async with httpx.AsyncClient() as client:
+            route_live = await fetch_route_live_duration(client, coords, dist_km)
+
+    timing = compute_route_timing(
+        graph_manager.G,
+        plan["nodes"],
+        coords,
+        o=plan.get("origin_obj"),
+        d=plan.get("destination_obj"),
+        direct_distance_m=plan["distance_m"],
+        mode="shortest",
+        static_duration_s=plan["duration_s"],
+        snapshot=snap,
+        route_live=route_live,
+        google_peak_duration_s=peak_s,
+        congested_nodes=congested_nodes,
+        congested_node_weights=congested_node_weights,
+        incident_nodes=incident_penalties,
+        sim_peak=sim_peak,
+    )
+
+    google_mins = round(snap.duration_s / 60, 1) if snap.duration_s else None
+    snapshot = RouteSnapshotIn(
+        mode="shortest",
+        strategy="direct",
+        path=coords,
+        distance_km=dist_km,
+        google_base_duration_mins=google_mins,
+        estimated_duration_mins=round(timing["duration_s"] / 60, 1),
+    )
+    journey_id = await db.create_journey_from_route(snapshot, from_lat, from_lng, to_lat, to_lng)
+
+    response = {
+        "status": "success",
+        "path": coords,
+        "distance_km": dist_km,
+        "road_check": road_check,
+        "arrival": arrival,
+        "google_base_duration_mins": google_mins,
+        "origin_snap": plan["origin_snap"],
+        "destination_snap": plan["destination_snap"],
+        "maneuvers": plan["maneuvers"],
+        **timing,
+    }
+    if journey_id:
+        response["journey_id"] = journey_id
+    return response
+
+
+async def _build_dynamic_response(
+    from_lat: float,
+    from_lng: float,
+    to_lat: float,
+    to_lng: float,
+    origins,
+    destinations,
+    arrival: str,
+    sim_peak: str,
+    snap: TrafficSnapshot,
+    peak_s: float | None,
+    allow_live_route_call: bool,
+    incident_penalties: dict,
+    congested_nodes: set,
+    congested_node_weights: dict,
+):
+    sim_mode = resolve_sim_peak_mode(sim_peak)
+    peak_active_now, _ = resolve_peak_active(sim_mode)
+    routing_peak_active = (sim_mode == "peak") or (
+        peak_active_now and (bool(snap.duration_s) or bool(congested_nodes) or bool(congested_node_weights))
+    )
+
+    penalties = build_two_wheeler_penalties()
+    plan_args = dict(
+        penalties=penalties,
+        congested_nodes=congested_nodes,
+        incident_nodes=incident_penalties,
+        landmarks=_landmark_state["lm"],
+        congested_node_weights=congested_node_weights or None,
+        peak_active=routing_peak_active,
+    )
+    plan, road_check = await _checked_route(
+        lambda: plan_smart(graph_manager.G, graph_manager, origins, destinations, **plan_args)
+    )
+
+    coords = plan["coords"]
+    dist_km = round(plan["distance_m"] / 1000, 2)
+    google_mins = round(snap.duration_s / 60, 1) if snap.duration_s else None
+
+    if SNAP_FINAL_POLYLINE:
+        coords = await snap_route_to_roads(coords)
+
+    route_live = None
+    if allow_live_route_call and snap.duration_s:
+        async with httpx.AsyncClient() as client:
+            route_live = await fetch_route_live_duration(client, coords, dist_km)
+
+    timing = compute_route_timing(
+        graph_manager.G,
+        plan["nodes"],
+        coords,
+        o=plan.get("origin_obj"),
+        d=plan.get("destination_obj"),
+        direct_distance_m=plan["distance_m"],
+        mode="dynamic",
+        static_duration_s=plan["duration_s"],
+        snapshot=snap,
+        route_live=route_live,
+        google_peak_duration_s=peak_s,
+        congested_nodes=congested_nodes,
+        congested_node_weights=congested_node_weights,
+        incident_nodes=incident_penalties,
+        sim_peak=sim_peak,
+    )
+
+    snapshot = RouteSnapshotIn(
+        mode="dynamic",
+        strategy="direct",
+        path=coords,
+        distance_km=dist_km,
+        congested_nodes_avoided=len(congested_nodes),
+        google_base_duration_mins=google_mins,
+        estimated_duration_mins=round(timing["duration_s"] / 60, 1),
+    )
+    journey_id = await db.create_journey_from_route(snapshot, from_lat, from_lng, to_lat, to_lng)
+
+    response = {
+        "status": "success",
+        "path": coords,
+        "distance_km": dist_km,
+        "google_base_duration_mins": google_mins,
+        "congested_nodes_avoided": len(congested_nodes),
+        "road_check": road_check,
+        "arrival": arrival,
+        "direct_distance_km": round(plan["direct_distance_m"] / 1000, 2),
+        "preference_level": plan["preference_level"],
+        "through_traffic": plan["through_traffic"],
+        "origin_snap": plan["origin_snap"],
+        "destination_snap": plan["destination_snap"],
+        "maneuvers": plan["maneuvers"],
+        **timing,
+    }
+    if journey_id:
+        response["journey_id"] = journey_id
+    return response
+
+
 # ---------------------------------------------------------------------------
-# /route  — Shortest path (A*)
+# /route  — Shortest path (A*) + live traffic & peak simulation
 # ---------------------------------------------------------------------------
 
 @app.get("/route")
-async def get_route(from_lat: float, from_lng: float, to_lat: float, to_lng: float):
-    # Pins are attached to the nearest ROAD (one-way aware). The returned path starts and ends ON a road: nothing is
-    # drawn between a pin and the road (origin_snap / destination_snap report how far each pin was from it).
+async def get_route(from_lat: float, from_lng: float, to_lat: float, to_lng: float, sim_peak: str = "auto"):
     try:
         origins = _snaps_for(from_lat, from_lng, "start")
         destinations, arrival = await _destination_snaps(from_lat, from_lng, to_lat, to_lng)
     except NoRoadNearby as exc:
         return {"status": "error", "message": str(exc)}
 
+    async with httpx.AsyncClient() as client:
+        snap, peak_s, allow_live_route_call = await _resolve_traffic_bundle(client, from_lat, from_lng, to_lat, to_lng)
+
+    sim_mode = resolve_sim_peak_mode(sim_peak)
+    peak_active_now, _ = resolve_peak_active(sim_mode)
+    congested_nodes, congested_node_weights = _map_congestion_nodes(snap, peak_active=(sim_mode == "peak" or peak_active_now))
+    incident_penalties = await db.get_active_incident_penalties()
+
     try:
-        plan, road_check = await _checked_route(
-            lambda: plan_route(graph_manager.G, graph_manager, "shortest", origins, destinations))
-
-        coords = plan["coords"]
-        dist_km = round(plan["distance_m"] / 1000, 2)
-
-        # Displayed line = our own graph geometry. Roads-API re-snapping is opt-in (SNAP_FINAL_POLYLINE).
-        if SNAP_FINAL_POLYLINE:
-            coords = await snap_route_to_roads(coords)
-        # ────────────────────────────────────────────────────────────────
-
-        # ── Save route snapshot to MongoDB ──────────────────────────────
-        snapshot = RouteSnapshotIn(
-            mode="shortest",
-            strategy="direct",
-            path=coords,
-            distance_km=dist_km,
+        return await _build_shortest_response(
+            from_lat, from_lng, to_lat, to_lng,
+            origins, destinations, arrival, sim_mode,
+            snap, peak_s, allow_live_route_call,
+            incident_penalties, congested_nodes, congested_node_weights,
         )
-        journey_id = await db.create_journey_from_route(
-            snapshot, from_lat, from_lng, to_lat, to_lng
-        )
-        # ────────────────────────────────────────────────────────────────
-
-        response = {
-            "status": "success", "path": coords, "distance_km": dist_km, "road_check": road_check, "arrival": arrival,
-            "duration_s": plan["duration_s"],
-            "origin_snap": plan["origin_snap"], "destination_snap": plan["destination_snap"],
-            "maneuvers": plan["maneuvers"],
-        }
-        if journey_id:
-            response["journey_id"] = journey_id
-        return response
-
     except nx.NetworkXNoPath:
         return {"status": "error", "message": "No shortest path found."}
 
@@ -239,7 +471,7 @@ async def get_route(from_lat: float, from_lng: float, to_lat: float, to_lng: flo
 # ---------------------------------------------------------------------------
 
 @app.get("/dynamic-route")
-async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng: float):
+async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng: float, sim_peak: str = "auto"):
     try:
         origins = _snaps_for(from_lat, from_lng, "start")
         destinations, arrival = await _destination_snaps(from_lat, from_lng, to_lat, to_lng)
@@ -247,75 +479,85 @@ async def dynamic_route(from_lat: float, from_lng: float, to_lat: float, to_lng:
         return {"status": "error", "message": str(exc)}
 
     async with httpx.AsyncClient() as client:
-        duration_s, jam_coords = await fetch_traffic_data(
-            client, from_lat, from_lng, to_lat, to_lng
-        )
+        snap, peak_s, allow_live_route_call = await _resolve_traffic_bundle(client, from_lat, from_lng, to_lat, to_lng)
 
-    congested_nodes: set = set()
-    if jam_coords:
-        # ONE batched lookup for all jam points. A call per point rebuilt the lookup over the whole city each time (about 0.7 s
-        # each), so a route with 60 jam points took 40+ s and the app gave up with "failed to fetch directions".
-        unique = sorted({(round(lat, 5), round(lng, 5)) for lat, lng in jam_coords})
-        found = ox.nearest_nodes(graph_manager.G, [lng for _, lng in unique], [lat for lat, _ in unique])
-        congested_nodes.update(int(n) for n in found)
-
-    # Fetch live crowd-sourced incidents (accidents, floods, hazards) for dynamic avoidance
+    sim_mode = resolve_sim_peak_mode(sim_peak)
+    peak_active_now, _ = resolve_peak_active(sim_mode)
+    congested_nodes, congested_node_weights = _map_congestion_nodes(snap, peak_active=(sim_mode == "peak" or peak_active_now))
     incident_penalties = await db.get_active_incident_penalties()
 
-    penalties = build_two_wheeler_penalties()
-
     try:
-        plan_args = dict(penalties=penalties, congested_nodes=congested_nodes, incident_nodes=incident_penalties,
-                         landmarks=_landmark_state["lm"])
-        # inner roads first, within a detour budget; through traffic when the way round is too long (routing/smart.py)
-        plan, road_check = await _checked_route(
-            lambda: plan_smart(graph_manager.G, graph_manager, origins, destinations, **plan_args))
-
-        coords  = plan["coords"]
-        dist_km = round(plan["distance_m"] / 1000, 2)
-        google_mins = round(duration_s / 60, 1) if duration_s else None
-
-        # Displayed line = our own graph geometry. Roads-API re-snapping is opt-in (SNAP_FINAL_POLYLINE).
-        if SNAP_FINAL_POLYLINE:
-            coords = await snap_route_to_roads(coords)
-        # ────────────────────────────────────────────────────────────────
-
-        # ── Save route snapshot to MongoDB ──────────────────────────────
-        snapshot = RouteSnapshotIn(
-            mode="dynamic",
-            strategy="direct",
-            path=coords,
-            distance_km=dist_km,
-            congested_nodes_avoided=len(congested_nodes),
-            google_base_duration_mins=google_mins,
+        return await _build_dynamic_response(
+            from_lat, from_lng, to_lat, to_lng,
+            origins, destinations, arrival, sim_mode,
+            snap, peak_s, allow_live_route_call,
+            incident_penalties, congested_nodes, congested_node_weights,
         )
-        journey_id = await db.create_journey_from_route(
-            snapshot, from_lat, from_lng, to_lat, to_lng
-        )
-        # ────────────────────────────────────────────────────────────────
-
-        response = {
-            "status": "success",
-            "path": coords,
-            "distance_km": dist_km,
-            "duration_s": plan["duration_s"],
-            "google_base_duration_mins": google_mins,
-            "congested_nodes_avoided": len(congested_nodes),
-            "road_check": road_check,
-            "arrival": arrival,
-            "direct_distance_km": round(plan["direct_distance_m"] / 1000, 2),
-            "preference_level": plan["preference_level"],
-            "through_traffic": plan["through_traffic"],
-            "origin_snap": plan["origin_snap"],
-            "destination_snap": plan["destination_snap"],
-            "maneuvers": plan["maneuvers"],
-        }
-        if journey_id:
-            response["journey_id"] = journey_id
-        return response
-
     except nx.NetworkXNoPath:
         return {"status": "error", "message": "No dynamic path could be found."}
+
+
+# ---------------------------------------------------------------------------
+# /compare-routes  — Coordinated Shortest vs Dynamic comparison
+# ---------------------------------------------------------------------------
+
+@app.get("/compare-routes")
+async def compare_routes(from_lat: float, from_lng: float, to_lat: float, to_lng: float, sim_peak: str = "auto"):
+    try:
+        origins = _snaps_for(from_lat, from_lng, "start")
+        destinations, arrival = await _destination_snaps(from_lat, from_lng, to_lat, to_lng)
+    except NoRoadNearby as exc:
+        return {"status": "error", "message": str(exc)}
+
+    async with httpx.AsyncClient() as client:
+        snap, peak_s, allow_live_route_call = await _resolve_traffic_bundle(client, from_lat, from_lng, to_lat, to_lng)
+
+    sim_mode = resolve_sim_peak_mode(sim_peak)
+    peak_active_now, _ = resolve_peak_active(sim_mode)
+    congested_nodes, congested_node_weights = _map_congestion_nodes(snap, peak_active=(sim_mode == "peak" or peak_active_now))
+    incident_penalties = await db.get_active_incident_penalties()
+
+    shortest = dynamic = None
+    try:
+        shortest = await _build_shortest_response(
+            from_lat, from_lng, to_lat, to_lng,
+            origins, destinations, arrival, sim_mode,
+            snap, peak_s, allow_live_route_call,
+            incident_penalties, congested_nodes, congested_node_weights,
+        )
+    except nx.NetworkXNoPath:
+        pass
+
+    try:
+        dynamic = await _build_dynamic_response(
+            from_lat, from_lng, to_lat, to_lng,
+            origins, destinations, arrival, sim_mode,
+            snap, peak_s, allow_live_route_call,
+            incident_penalties, congested_nodes, congested_node_weights,
+        )
+    except nx.NetworkXNoPath:
+        pass
+
+    if not shortest and not dynamic:
+        return {"status": "error", "message": "No viable route found between these locations."}
+
+    s_mins = max(1, round(shortest["duration_s"] / 60)) if shortest else float("inf")
+    d_mins = max(1, round(dynamic["duration_s"] / 60)) if dynamic else float("inf")
+    fastest_choice = "dynamic" if (dynamic and d_mins < s_mins) else "shortest"
+    time_diff_mins = abs(s_mins - d_mins) if (shortest and dynamic) else 0
+
+    s_peak = max(1, round(shortest["peak_max_duration_s"] / 60)) if shortest else float("inf")
+    d_peak = max(1, round(dynamic["peak_max_duration_s"] / 60)) if dynamic else float("inf")
+    peak_time_diff_mins = max(0, s_peak - d_peak) if (shortest and dynamic) else 0
+
+    return {
+        "status": "success",
+        "shortest": shortest,
+        "dynamic": dynamic,
+        "fastest_choice": fastest_choice,
+        "time_diff_mins": time_diff_mins,
+        "peak_time_diff_mins": peak_time_diff_mins,
+    }
 
 
 

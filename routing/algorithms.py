@@ -95,7 +95,7 @@ def _resolve_blacklist(blacklist=None):
     from routing.edge_blacklist import edge_blacklist
     return edge_blacklist
 
-def two_wheeler_edge_cost(edge_data, graph_mgr, penalties=None, u=None, v=None, congested_nodes=None, incident_nodes=None, blacklist=None):
+def two_wheeler_edge_cost(edge_data, graph_mgr, penalties=None, u=None, v=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None):
     """
     cost = length * M + T, in metre-equivalents.
       M = road_class * congestion * incident * roundabout * surface * blacklist   (every factor applies to every edge)
@@ -116,9 +116,17 @@ def two_wheeler_edge_cost(edge_data, graph_mgr, penalties=None, u=None, v=None, 
     if FLYOVER_EXCEPTION_ENABLED and bridge and str(bridge).lower() not in ('no', 'false', '0') and hw in MAIN_ROAD_TYPES:
         penalty = min(penalty, FLYOVER_MAIN_ROAD_MULTIPLIER)
 
-    # Dynamic Congestion Penalty (avoid Google Maps traffic jams)
-    if congested_nodes and (u in congested_nodes or v in congested_nodes):
-        penalty *= CONGESTED_NODE_MULTIPLIER
+    # Dynamic Congestion Penalty (graduated SLOW/TRAFFIC_JAM/SEVERE weights >= 1.0, or legacy CONGESTED_NODE_MULTIPLIER)
+    cong_mult = 1.0
+    if congested_node_weights:
+        cong_mult = max(
+            cong_mult,
+            max(1.0, float(congested_node_weights.get(u, 1.0))) if u is not None else 1.0,
+            max(1.0, float(congested_node_weights.get(v, 1.0))) if v is not None else 1.0,
+        )
+    if cong_mult <= 1.0 and congested_nodes and (u in congested_nodes or v in congested_nodes):
+        cong_mult = CONGESTED_NODE_MULTIPLIER
+    penalty *= cong_mult
 
     # Dynamic Crowd-Reported Incident Penalty (crashes, flooded roads, hazards)
     if incident_nodes and (u is not None or v is not None):
@@ -299,13 +307,13 @@ def length_cost_fn(blacklist=None):
         return min(float(d.get('length', 1.0)) for d in edge_data.values()) * bl_penalty
     return cost
 
-def two_wheeler_cost_fn(graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None):
+def two_wheeler_cost_fn(graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None):
     """Weight function for /dynamic-route: two_wheeler_edge_cost (cheapest of any parallel edges)."""
     bl = _resolve_blacklist(blacklist)
     def cost(u, v, edge_data):
         if 'length' in edge_data:
-            return two_wheeler_edge_cost(edge_data, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl)
-        return min(two_wheeler_edge_cost(d, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl) for d in edge_data.values())
+            return two_wheeler_edge_cost(edge_data, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl, congested_node_weights)
+        return min(two_wheeler_edge_cost(d, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl, congested_node_weights) for d in edge_data.values())
     return cost
 
 def length_cost_floor(blacklist=None):
@@ -321,10 +329,10 @@ def astar_on_graph(graph, start_node, end_node, blacklist=None):
     heuristic = build_heuristic(graph, end_node, length_cost_floor(bl))
     return nx.astar_path(graph, start_node, end_node, heuristic=heuristic, weight=length_cost_fn(bl))
 
-def two_wheeler_astar(graph, start_node, end_node, graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None):
+def two_wheeler_astar(graph, start_node, end_node, graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None):
     bl = _resolve_blacklist(blacklist)
     heuristic = build_heuristic(graph, end_node, min_cost_multiplier(penalties, graph_mgr, bl))
-    cost = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl)
+    cost = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl, congested_node_weights)
     return nx.astar_path(graph, start_node, end_node, heuristic=heuristic, weight=cost)
 
 def astar_multi(graph, sources, targets, weight, multiplier):

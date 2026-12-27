@@ -6,6 +6,7 @@ import {
   Point,
   RouteMode,
   RouteResponse,
+  SimPeakMode,
   ThemeMode,
   ToastMessage,
   TripSummary,
@@ -60,8 +61,8 @@ const THEME_KEY = 'blr_nav_theme';
 const UPGRADE_WITHIN_M = 40;
 
 /** Identifies what a route was calculated for, so an old route is never offered for a new choice. */
-const tripKey = (from: Point | null, to: Point | null, mode: RouteMode) =>
-  from && to ? `${from.lat},${from.lng}|${to.lat},${to.lng}|${mode}` : '';
+const tripKey = (from: Point | null, to: Point | null, mode: RouteMode, simPeak: SimPeakMode = 'auto') =>
+  from && to ? `${from.lat},${from.lng}|${to.lat},${to.lng}|${mode}|${simPeak}` : '';
 
 export default function NavigationApp() {
   const [theme, setTheme] = useState<ThemeMode>('light');
@@ -83,6 +84,10 @@ export default function NavigationApp() {
   const [destination, setDestination] = useState<Point | null>(null);
   const [activeInput, setActiveInput] = useState<'origin' | 'destination'>('origin');
   const [mode, setMode] = useState<RouteMode>('shortest');
+  const [simPeak, setSimPeak] = useState<SimPeakMode>('auto');
+  const toggleSimPeak = useCallback(() => {
+    setSimPeak((current) => (current === 'peak' ? 'auto' : 'peak'));
+  }, []);
   const [routeData, setRouteData] = useState<RouteResponse | null>(null);
   const [shortestRouteData, setShortestRouteData] = useState<RouteResponse | null>(null);
   const [dynamicRouteData, setDynamicRouteData] = useState<RouteResponse | null>(null);
@@ -355,7 +360,7 @@ export default function NavigationApp() {
     setLoading(true);
     try {
       if (mode === 'fastest') {
-        const both = await fetchBothRoutes(origin, destination, controller.signal);
+        const both = await fetchBothRoutes(origin, destination, controller.signal, simPeak);
         if (!latestRoute.current.isCurrent(token) || both.aborted) return;
         setShortestRouteData(both.shortest);
         setDynamicRouteData(both.dynamic);
@@ -367,18 +372,18 @@ export default function NavigationApp() {
         if (activeRes && activeRes.path && activeRes.path.length > 0) {
           setRouteData(activeRes);
           notifySnap(activeRes);
-          setRouteFor(tripKey(origin, destination, mode));
+          setRouteFor(tripKey(origin, destination, mode, simPeak));
         } else {
           setRouteData(null);
           addToast('Could not calculate fastest route comparison.', 'error');
         }
       } else {
-        const res = await fetchRoute(mode, origin, destination, controller.signal);
+        const res = await fetchRoute(mode, origin, destination, controller.signal, { simPeak });
         if (!latestRoute.current.isCurrent(token) || res.aborted) return;
         if (res.status === 'success' && res.path && res.path.length > 0) {
           setRouteData(res);
           notifySnap(res);
-          setRouteFor(tripKey(origin, destination, mode));
+          setRouteFor(tripKey(origin, destination, mode, simPeak));
           if (mode === 'shortest') {
             setShortestRouteData(res);
             setDynamicRouteData(null);
@@ -401,7 +406,7 @@ export default function NavigationApp() {
     } finally {
       if (latestRoute.current.isCurrent(token)) setLoading(false);
     }
-  }, [origin, destination, mode, addToast, notifySnap]);
+  }, [origin, destination, mode, simPeak, addToast, notifySnap]);
 
   /**
    * Reroute from an arbitrary GPS position to the destination.
@@ -449,7 +454,7 @@ export default function NavigationApp() {
       // then switch to the Dynamic route when it arrives, if the rider is still on it.
       let shownQuick: RouteResponse | null = null;
       if (rerouteMode === 'dynamic') {
-        const quick = await fetchRoute('shortest', rerouteOrigin, destination, signal, { live: false });
+        const quick = await fetchRoute('shortest', rerouteOrigin, destination, signal, { live: false, simPeak });
         if (quick.aborted || !latestRoute.current.isCurrent(token)) return;
         if (usable(quick)) {
           show(quick);
@@ -459,7 +464,7 @@ export default function NavigationApp() {
         }
       }
 
-      const res = await fetchRoute(rerouteMode, rerouteOrigin, destination, signal, { plain: true, live: !shownQuick });
+      const res = await fetchRoute(rerouteMode, rerouteOrigin, destination, signal, { plain: true, live: !shownQuick, simPeak });
       if (res.aborted || !latestRoute.current.isCurrent(token)) return;
 
       if (usable(res)) {
@@ -484,7 +489,7 @@ export default function NavigationApp() {
     } finally {
       if (latestRoute.current.isCurrent(token)) setIsRerouting(false);
     }
-  }, [destination, mode, selectedRouteType, addToast, voiceEnabled]);
+  }, [destination, mode, selectedRouteType, simPeak, addToast, voiceEnabled]);
 
   // Keep the ref always pointing to the latest version of rerouteFromPosition
   // so the navigation engine can call it via a stable ref without stale closures
@@ -770,6 +775,7 @@ export default function NavigationApp() {
         isFollowingCamera={isFollowingCamera}
         isNavigating={isNavigating}
         isInPip={isInPip}
+        trafficIntervals={isNavigating ? null : routeData?.traffic_intervals}
         activeIncidents={activeIncidents}
         droppedPin={droppedPin}
         onLongPress={handleLongPress}
@@ -809,7 +815,7 @@ export default function NavigationApp() {
                 {/* Desktop Mode Selector */}
                 {!isNavigating && (
                   <div className="hidden sm:flex flex-1 justify-end">
-                    <ModeSelector mode={mode} onSelectMode={setMode} />
+                    <ModeSelector mode={mode} onSelectMode={setMode} simPeak={simPeak} onToggleSimPeak={toggleSimPeak} />
                   </div>
                 )}
               </div>
@@ -817,7 +823,7 @@ export default function NavigationApp() {
               {/* Mobile Mode Selector (Centered responsive tabs) */}
               {!isNavigating && (
                 <div className="flex sm:hidden justify-center w-full">
-                  <ModeSelector mode={mode} onSelectMode={setMode} />
+                  <ModeSelector mode={mode} onSelectMode={setMode} simPeak={simPeak} onToggleSimPeak={toggleSimPeak} />
                 </div>
               )}
             </div>
@@ -885,7 +891,7 @@ export default function NavigationApp() {
                 />
               </div>
             ) : (
-              routeData?.path && routeFor === tripKey(origin, destination, mode) && (
+              routeData?.path && routeFor === tripKey(origin, destination, mode, simPeak) && (
                 <div className="pointer-events-auto">
                   <BottomActionBar
                     routeData={routeData}

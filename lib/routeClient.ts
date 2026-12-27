@@ -8,7 +8,7 @@
  *    app starts often fails while the network settles.
  *  - A server error, a slow server and an unreachable server each give a different, readable message.
  */
-import type { RouteMode, RouteResponse, Point } from './types';
+import type { RouteMode, RouteResponse, Point, SimPeakMode } from './types';
 
 export interface RouteClientOptions {
   fetchImpl: typeof fetch;
@@ -23,7 +23,8 @@ export async function requestRoute(
   mode: RouteMode,
   from: Point,
   to: Point,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  simPeak?: SimPeakMode
 ): Promise<RouteResponse> {
   const timeoutMs = opts.timeoutMs ?? 90000;
   const delays = opts.retryDelaysMs ?? [800, 1600];
@@ -34,6 +35,9 @@ export async function requestRoute(
     to_lat: String(to.lat),
     to_lng: String(to.lng),
   });
+  if (simPeak === 'peak' || simPeak === 'off') {
+    params.set('sim_peak', simPeak);
+  }
   const url = `${opts.baseUrl}${endpoint}?${params.toString()}`;
 
   const cancelled = (): RouteResponse => ({ status: 'error', aborted: true, message: 'Request cancelled' });

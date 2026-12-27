@@ -1,9 +1,29 @@
+import time
 import httpx
 from core.config import (
     GOOGLE_KEY, ROUTES_KEY, ROUTES_API_URL,
     ROADS_KEY, ROADS_SNAP_API_URL, VERIFY_SHADOW_MODE,
-    ROAD_VERIFY_MAX_DEVIATION_M, ROAD_VERIFY_SPACING_M, ROAD_VERIFY_MAX_REQUESTS
+    ROAD_VERIFY_MAX_DEVIATION_M, ROAD_VERIFY_SPACING_M, ROAD_VERIFY_MAX_REQUESTS,
+    LIVE_TRAFFIC_CACHE_TTL_S,
 )
+from routing.traffic_sim import (
+    TrafficSnapshot,
+    next_peak_departure_iso,
+    parse_duration_s,
+    sample_heading_waypoints,
+)
+
+# Short-lived server caches so Fastest / compare requests and rapid re-polls do not duplicate paid Routes API calls.
+_traffic_cache: dict[tuple, tuple[float, TrafficSnapshot]] = {}
+_route_live_cache: dict[tuple, tuple[float, dict]] = {}
+_peak_cache: dict[tuple, tuple[float, float]] = {}
+
+
+def reset_traffic_caches():
+    """Clears in-memory Routes API caches (for tests)."""
+    _traffic_cache.clear()
+    _route_live_cache.clear()
+    _peak_cache.clear()
 
 
 def _mark_bad(u, v, **kwargs):
@@ -46,56 +66,231 @@ def decode_polyline(encoded: str):
         coords.append([lat / 1e5, lng / 1e5])
     return coords
 
-async def fetch_traffic_data(client: httpx.AsyncClient, from_lat, from_lng, to_lat, to_lng):
-    """Fetches the route and extracts specific coordinates of heavy congestion."""
-    if not ROUTES_KEY: return None, []
-    
+async def fetch_traffic_snapshot(client: httpx.AsyncClient, from_lat, from_lng, to_lat, to_lng) -> TrafficSnapshot:
+    """
+    Fetches Google's live two-wheeler traffic snapshot (TRAFFIC_AWARE_OPTIMAL) with staticDuration,
+    encoded polyline, and segment-level speedReadingIntervals (NORMAL, SLOW, TRAFFIC_JAM, SEVERE).
+    """
+    if not ROUTES_KEY:
+        return TrafficSnapshot()
+
+    cache_key = (round(float(from_lat), 4), round(float(from_lng), 4), round(float(to_lat), 4), round(float(to_lng), 4))
+    cached = _traffic_cache.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < LIVE_TRAFFIC_CACHE_TTL_S:
+        return cached[1]
+
     body = {
         "origin": {"location": {"latLng": {"latitude": from_lat, "longitude": from_lng}}},
         "destination": {"location": {"latLng": {"latitude": to_lat, "longitude": to_lng}}},
         "travelMode": "TWO_WHEELER",
-        "routingPreference": "TRAFFIC_AWARE",
-        "extraComputations": ["TRAFFIC_ON_POLYLINE"]
+        "routingPreference": "TRAFFIC_AWARE_OPTIMAL",
+        "extraComputations": ["TRAFFIC_ON_POLYLINE"],
     }
-    
-    # We need the polyline, duration, and the speed reading intervals
+
     headers = {
-        "Content-Type": "application/json", 
-        "X-Goog-Api-Key": ROUTES_KEY, 
-        "X-Goog-FieldMask": "routes.duration,routes.polyline.encodedPolyline,routes.travelAdvisory.speedReadingIntervals"
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": ROUTES_KEY,
+        "X-Goog-FieldMask": (
+            "routes.duration,routes.staticDuration,routes.distanceMeters,"
+            "routes.polyline.encodedPolyline,routes.travelAdvisory.speedReadingIntervals"
+        ),
     }
-    
+
     try:
         res = await client.post(ROUTES_API_URL, json=body, headers=headers, timeout=8.0)
         res.raise_for_status()
         routes = res.json().get("routes")
-        if not routes: return None, []
-        
+        if not routes:
+            return TrafficSnapshot()
+
         route = routes[0]
-        duration = float(route.get("duration", "").rstrip("s"))
-        
-        # Decode the polyline into a list of [lat, lng]
+        duration = parse_duration_s(route.get("duration"))
+        static_duration = parse_duration_s(route.get("staticDuration"))
+        distance_m = route.get("distanceMeters")
+        distance_m = float(distance_m) if distance_m is not None else None
+
         encoded_poly = route.get("polyline", {}).get("encodedPolyline", "")
         coords = decode_polyline(encoded_poly)
-        
-        # Identify Congestion Points
-        congestion_coords = []
-        intervals = route.get("travelAdvisory", {}).get("speedReadingIntervals", [])
-        
-        for interval in intervals:
-            speed = interval.get("speed")
-            # Google maps 'TRAFFIC_JAM' and 'SLOW' to heavy congestion
-            if speed in ["TRAFFIC_JAM", "SEVERE"]:
-                start_idx = interval.get("startPolylinePointIndex", 0)
-                end_idx = interval.get("endPolylinePointIndex", len(coords) - 1)
-                # Collect the coordinates where the jam is happening
-                congestion_coords.extend(coords[start_idx:end_idx + 1])
-                
-        return duration, congestion_coords
-        
+
+        slow_coords = []
+        jam_coords = []
+        severe_coords = []
+        raw_intervals = route.get("travelAdvisory", {}).get("speedReadingIntervals", []) or []
+
+        for interval in raw_intervals:
+            speed = str(interval.get("speed") or "").upper()
+            start_idx = max(0, int(interval.get("startPolylinePointIndex", 0)))
+            end_idx = min(len(coords) - 1, int(interval.get("endPolylinePointIndex", len(coords) - 1)))
+            if not coords or end_idx < start_idx:
+                continue
+            span = coords[start_idx:end_idx + 1]
+            if speed == "SLOW":
+                slow_coords.extend(span)
+            elif speed == "TRAFFIC_JAM":
+                jam_coords.extend(span)
+            elif speed == "SEVERE":
+                jam_coords.extend(span)
+                severe_coords.extend(span)
+
+        snap = TrafficSnapshot(
+            duration_s=duration,
+            static_duration_s=static_duration,
+            distance_m=distance_m,
+            poly_coords=coords,
+            intervals=raw_intervals,
+            slow_coords=slow_coords,
+            jam_coords=jam_coords,
+            severe_coords=severe_coords,
+        )
+        _traffic_cache[cache_key] = (time.monotonic(), snap)
+        return snap
+
     except Exception as exc:
         print(f"Routes API traffic fetch failed: {type(exc).__name__} - {exc}")
-        return None, []
+        return TrafficSnapshot()
+
+
+async def fetch_traffic_data(client: httpx.AsyncClient, from_lat, from_lng, to_lat, to_lng):
+    """Fetches the route and extracts specific coordinates of heavy congestion."""
+    snap = await fetch_traffic_snapshot(client, from_lat, from_lng, to_lat, to_lng)
+    return snap.duration_s, snap.jam_coords
+
+
+async def fetch_route_live_duration(
+    client: httpx.AsyncClient,
+    path_coords: list,
+    distance_km: float | None,
+) -> dict | None:
+    """
+    Asks Google Routes API (TWO_WHEELER + TRAFFIC_AWARE_OPTIMAL) for the exact live travel time
+    and speed intervals along OUR route polyline using heading-smoothed `via` waypoints.
+    Returns dict {duration_s, static_duration_s, distance_m, poly_coords, intervals} or None if unmatched.
+    """
+    if not ROUTES_KEY or not path_coords or len(path_coords) < 2 or not distance_km:
+        return None
+
+    cache_key = (
+        round(float(path_coords[0][0]), 4),
+        round(float(path_coords[0][1]), 4),
+        round(float(path_coords[-1][0]), 4),
+        round(float(path_coords[-1][1]), 4),
+        len(path_coords),
+        round(float(distance_km), 2),
+    )
+    cached = _route_live_cache.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < LIVE_TRAFFIC_CACHE_TTL_S:
+        return cached[1]
+
+    ours_m = float(distance_km) * 1000.0
+    tried = -1
+    origin_loc = {"latLng": {"latitude": float(path_coords[0][0]), "longitude": float(path_coords[0][1])}}
+    dest_loc = {"latLng": {"latitude": float(path_coords[-1][0]), "longitude": float(path_coords[-1][1])}}
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": ROUTES_KEY,
+        "X-Goog-FieldMask": (
+            "routes.duration,routes.staticDuration,routes.distanceMeters,"
+            "routes.polyline.encodedPolyline,routes.travelAdvisory.speedReadingIntervals"
+        ),
+    }
+
+    for max_pts in (25, 8):
+        samples = sample_heading_waypoints(path_coords, max_points=max_pts)
+        if len(samples) == tried:
+            break
+        tried = len(samples)
+        intermediates = [
+            {
+                "location": {
+                    "latLng": {"latitude": float(s["lat"]), "longitude": float(s["lng"])},
+                    "heading": int(s["heading"]),
+                },
+                "via": True,
+            }
+            for s in samples
+        ]
+        body = {
+            "origin": {"location": origin_loc},
+            "destination": {"location": dest_loc},
+            "intermediates": intermediates,
+            "travelMode": "TWO_WHEELER",
+            "routingPreference": "TRAFFIC_AWARE_OPTIMAL",
+            "extraComputations": ["TRAFFIC_ON_POLYLINE"],
+        }
+        try:
+            res = await client.post(ROUTES_API_URL, json=body, headers=headers, timeout=8.0)
+            if res.status_code != 200:
+                print(f"[RouteLive] Routes API HTTP {res.status_code}: {res.text[:160]}")
+                return None
+            routes = res.json().get("routes") or []
+            if not routes:
+                continue
+            r = routes[0]
+            dur = parse_duration_s(r.get("duration"))
+            dist_m = float(r.get("distanceMeters") or 0)
+            if not dur or dist_m <= 0:
+                continue
+            if abs(dist_m - ours_m) <= 0.05 * ours_m + 60.0:
+                static_dur = parse_duration_s(r.get("staticDuration"))
+                encoded = r.get("polyline", {}).get("encodedPolyline", "")
+                poly_coords = decode_polyline(encoded) if encoded else []
+                intervals = r.get("travelAdvisory", {}).get("speedReadingIntervals", []) or []
+                result = {
+                    "duration_s": dur,
+                    "static_duration_s": static_dur,
+                    "distance_m": dist_m,
+                    "poly_coords": poly_coords,
+                    "intervals": intervals,
+                }
+                _route_live_cache[cache_key] = (time.monotonic(), result)
+                return result
+        except Exception as exc:
+            print(f"[RouteLive] request failed: {type(exc).__name__} - {exc}")
+            return None
+    return None
+
+
+async def fetch_peak_corridor_duration(
+    client: httpx.AsyncClient,
+    from_lat: float,
+    from_lng: float,
+    to_lat: float,
+    to_lng: float,
+) -> float | None:
+    """
+    Queries Google Routes API (TWO_WHEELER + TRAFFIC_AWARE_OPTIMAL) at the next weekday Bengaluru
+    evening peak (18:30 IST) to obtain a historical peak-hour baseline duration in seconds.
+    """
+    if not ROUTES_KEY:
+        return None
+    cache_key = (round(float(from_lat), 4), round(float(from_lng), 4), round(float(to_lat), 4), round(float(to_lng), 4))
+    cached = _peak_cache.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < 600:
+        return cached[1]
+
+    body = {
+        "origin": {"location": {"latLng": {"latitude": from_lat, "longitude": from_lng}}},
+        "destination": {"location": {"latLng": {"latitude": to_lat, "longitude": to_lng}}},
+        "travelMode": "TWO_WHEELER",
+        "routingPreference": "TRAFFIC_AWARE_OPTIMAL",
+        "departureTime": next_peak_departure_iso(),
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": ROUTES_KEY,
+        "X-Goog-FieldMask": "routes.duration",
+    }
+    try:
+        res = await client.post(ROUTES_API_URL, json=body, headers=headers, timeout=8.0)
+        if res.status_code != 200:
+            return None
+        routes = res.json().get("routes") or []
+        dur = parse_duration_s(routes[0].get("duration")) if routes else None
+        if dur:
+            _peak_cache[cache_key] = (time.monotonic(), dur)
+        return dur
+    except Exception:
+        return None
     
 async def search_places(q: str):
     if not GOOGLE_KEY: return await _search_nominatim(q)

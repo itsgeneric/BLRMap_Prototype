@@ -183,6 +183,53 @@ test('the panel renders nothing without a route', () => {
   assert.equal(panel({ routeData: null }).result(), null);
 });
 
+test('BottomActionBar shows Live traffic, peak max time, and traffic status badge', () => {
+  const shortestRouteData = {
+    ...route({ distance_km: 6 }),
+    duration_s: 1080, // 18 min
+    peak_max_duration_s: 1800, // 30 min
+    time_source: 'live',
+    traffic_status: 'heavy',
+    traffic_label: 'Traffic bad · Main road delays',
+  };
+  const single = textOf(panel({ mode: 'shortest', routeData: shortestRouteData }).result());
+  assert.match(single, /18 min/);
+  assert.match(single, /Live traffic/);
+  assert.match(single, /Traffic bad/);
+  assert.match(single, /Up to 30 min in peak/);
+});
+
+test('comparison cards surface peak-hour savings even when current off-peak durations tie', () => {
+  const shortestRouteData = {
+    ...route({ distance_km: 6 }),
+    duration_s: 900, // 15 min now
+    peak_max_duration_s: 1800, // up to 30 min in peak
+    time_source: 'live',
+    traffic_status: 'heavy',
+  };
+  const dynamicRouteData = {
+    ...route({ distance_km: 6.3 }),
+    duration_s: 900, // 15 min now
+    peak_max_duration_s: 1080, // up to 18 min in peak
+    time_source: 'live',
+    traffic_status: 'clear',
+    congested_nodes_avoided: 3,
+  };
+  const txt = textOf(
+    panel({
+      mode: 'fastest',
+      routeData: shortestRouteData,
+      shortestRouteData,
+      dynamicRouteData,
+      selectedRouteType: 'shortest',
+    }).result()
+  );
+  assert.match(txt, /Dynamic saves up to 12 min in peak/);
+  assert.match(txt, /Up to 30 min peak/);
+  assert.match(txt, /Traffic bad/);
+  assert.match(txt, /Avoids 3 jams/);
+});
+
 // ------------------------------------------------------------------ incident report
 function report(t: any, extra: object = {}) {
   t.mock.timers.enable({ apis: ['setInterval'] });

@@ -1,4 +1,4 @@
-import { Point, RouteMode, RouteResponse, SearchResult, IncidentType, RoadIncident } from './types';
+import { Point, RouteMode, RouteResponse, SearchResult, IncidentType, RoadIncident, SimPeakMode } from './types';
 
 import { API_BASE } from './apiBase';
 import { completeRoute } from './routeInfo';
@@ -124,21 +124,32 @@ export async function searchPlaces(query: string, signal?: AbortSignal): Promise
 }
 
 /** One route exactly as the backend planned it, with its turn list; not yet timed. */
-async function plannedRoute(mode: RouteMode, from: Point, to: Point, signal?: AbortSignal): Promise<RouteResponse> {
+async function plannedRoute(
+  mode: RouteMode,
+  from: Point,
+  to: Point,
+  signal?: AbortSignal,
+  simPeak?: SimPeakMode
+): Promise<RouteResponse> {
   // All the request logic (timeout, retries, cancel handling, readable errors) lives in lib/routeClient.ts, where it is tested.
   const res = await requestRoute(
     { fetchImpl: (input, init) => fetch(input, init), baseUrl: getApiBase() },
     mode,
     from,
     to,
-    signal
+    signal,
+    simPeak
   );
   return completeRoute(res); // turn list (see lib/routeInfo.ts)
 }
 
 /** The same routes with the time to show: live traffic for all of them, or one common pace for all of them. */
 export async function timeRoutes(routes: RouteResponse[], live = true): Promise<RouteResponse[]> {
-  const seconds = await Promise.all(routes.map((r) => (live ? liveSeconds(r.path, r.distance_km) : null)));
+  const seconds = await Promise.all(
+    routes.map((r) =>
+      live && r.time_source !== 'live' && r.sim_peak_mode !== 'peak' ? liveSeconds(r.path, r.distance_km) : null
+    )
+  );
   return timeTogether(routes, seconds);
 }
 
@@ -147,6 +158,8 @@ export interface FetchRouteOptions {
   plain?: boolean;
   /** false: do not ask Google for live times (for a route needed at once) */
   live?: boolean;
+  /** Peak-hour simulation override ('auto' | 'peak' | 'off') */
+  simPeak?: SimPeakMode;
 }
 
 /**
@@ -161,14 +174,15 @@ export async function fetchRoute(
   options: FetchRouteOptions = {}
 ): Promise<RouteResponse> {
   const live = options.live !== false;
-  const compare = mode === 'dynamic' && !options.plain && live && liveTimeAvailable();
+  const simPeak = options.simPeak;
+  const compare = mode === 'dynamic' && !options.plain && live && (simPeak === 'peak' || liveTimeAvailable());
   const [res, direct] = await Promise.all([
-    plannedRoute(mode, from, to, signal),
-    compare ? plannedRoute('shortest', from, to, signal) : Promise.resolve(null),
+    plannedRoute(mode, from, to, signal, simPeak),
+    compare ? plannedRoute('shortest', from, to, signal, simPeak) : Promise.resolve(null),
   ]);
   if (res.status !== 'success' || !res.path) return res;
   if (direct?.status === 'success' && direct.path) {
-    const [dynamicTimed, directTimed] = await timeRoutes([res, direct]);
+    const [dynamicTimed, directTimed] = await timeRoutes([res, direct], live);
     return directIsQuicker(directTimed, dynamicTimed) ? { ...directTimed, route_choice: 'direct' } : dynamicTimed;
   }
   return (await timeRoutes([res], live))[0];
@@ -179,6 +193,7 @@ export interface BothRoutesResponse {
   dynamic: RouteResponse | null;
   fastestChoice: 'shortest' | 'dynamic';
   timeDiffMins: number;
+  peakTimeDiffMins?: number;
   /** a request was cancelled by a newer one: the caller should ignore this result silently */
   aborted?: boolean;
 }
@@ -189,11 +204,12 @@ export interface BothRoutesResponse {
 export async function fetchBothRoutes(
   from: Point,
   to: Point,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  simPeak?: SimPeakMode
 ): Promise<BothRoutesResponse> {
   const [shortestRes, dynamicRes] = await Promise.allSettled([
-    plannedRoute('shortest', from, to, signal),
-    plannedRoute('dynamic', from, to, signal),
+    plannedRoute('shortest', from, to, signal, simPeak),
+    plannedRoute('dynamic', from, to, signal, simPeak),
   ]);
 
   const aborted = [shortestRes, dynamicRes].some((r) => r.status === 'fulfilled' && r.value.aborted === true);
@@ -219,12 +235,16 @@ export async function fetchBothRoutes(
     dynamicEstMins < shortestEstMins && dynamic ? 'dynamic' : 'shortest';
 
   const timeDiffMins = Math.abs(shortestEstMins - dynamicEstMins);
+  const sPeakMins = shortest?.peak_max_duration_s ? Math.max(1, Math.round(shortest.peak_max_duration_s / 60)) : shortestEstMins;
+  const dPeakMins = dynamic?.peak_max_duration_s ? Math.max(1, Math.round(dynamic.peak_max_duration_s / 60)) : dynamicEstMins;
+  const peakTimeDiffMins = shortest && dynamic ? Math.max(0, sPeakMins - dPeakMins) : 0;
 
   return {
     shortest,
     dynamic,
     fastestChoice,
     timeDiffMins: isFinite(timeDiffMins) ? timeDiffMins : 0,
+    peakTimeDiffMins: isFinite(peakTimeDiffMins) ? peakTimeDiffMins : 0,
     aborted,
   };
 }

@@ -108,6 +108,25 @@ PREFERENCE_LEVELS = (1.0, 0.6, 0.3, 0.0)   # inner-road preference, strongest fi
 # Cost of a metre of jammed road. It was 25, which made a 300 m queue "worth" avoiding by 7 km. A two-wheeler filters
 # through traffic: at 2.0 it goes round only when the other way is less than twice the length of the jam.
 JAM_COST_MULTIPLIER = float(os.getenv("JAM_COST_MULTIPLIER", "2.0"))
+SLOW_NODE_MULTIPLIER = float(os.getenv("SLOW_NODE_MULTIPLIER", "1.6"))
+JAM_COST_MULTIPLIER_PEAK = float(os.getenv("JAM_COST_MULTIPLIER_PEAK", "3.2"))
+SEVERE_NODE_MULTIPLIER = float(os.getenv("SEVERE_NODE_MULTIPLIER", "4.0"))
+
+# Peak-hour simulation parameters (Bengaluru IST commute windows: 08:00-11:00 and 17:00-21:00)
+PEAK_HOURS_IST = ((8, 11), (17, 21))
+PEAK_MAX_DETOUR_RATIO = float(os.getenv("PEAK_MAX_DETOUR_RATIO", "1.28"))
+PEAK_DETOUR_SLACK_M = float(os.getenv("PEAK_DETOUR_SLACK_M", "450"))
+PEAK_SIGNAL_DELAY_S = float(os.getenv("PEAK_SIGNAL_DELAY_S", "40.0"))
+LIVE_TRAFFIC_CACHE_TTL_S = int(os.getenv("LIVE_TRAFFIC_CACHE_TTL_S", "60"))
+
+PEAK_ROAD_CONGESTION_FACTOR = {
+    'motorway': 2.6, 'motorway_link': 2.2,
+    'trunk': 2.4, 'trunk_link': 2.1,
+    'primary': 2.15, 'primary_link': 1.95,
+    'secondary': 1.85, 'secondary_link': 1.7,
+    'tertiary': 1.35, 'tertiary_link': 1.25,
+    'residential': 1.08, 'living_street': 1.05, 'unclassified': 1.08, 'service': 1.05, 'road': 1.25,
+}
 
 # Post-process that collapses tiny box loops in a route. OFF by default: turn penalties prevent those loops at the source.
 COLLAPSE_MICRO_LOOPS = os.getenv("COLLAPSE_MICRO_LOOPS", "false").strip().lower() in ("1", "true", "yes", "on")

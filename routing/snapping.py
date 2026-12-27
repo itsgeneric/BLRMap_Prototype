@@ -318,13 +318,13 @@ def _edge_cost(weight, G, snap):
 
 
 def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, congested_nodes=None,
-               incident_nodes=None, blacklist=None, turn_aware=True, landmarks=None):
+               incident_nodes=None, blacklist=None, turn_aware=True, landmarks=None, congested_node_weights=None):
     """
     Plans the trip. Access-only roads are open within ACCESS_ONLY_REACH_M of the pins; for a place deeper inside a large
     campus or estate, where that finds no way in, the whole connected cluster is opened. See _plan_route for the rest.
     """
     args = (G, graph_mgr, mode, origins, destinations, penalties, congested_nodes, incident_nodes, blacklist,
-            turn_aware, landmarks)
+            turn_aware, landmarks, congested_node_weights)
     try:
         return _plan_route(*args, reach_m=ACCESS_ONLY_REACH_M)
     except nx.NetworkXNoPath:
@@ -332,7 +332,7 @@ def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, conges
 
 
 def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_nodes, incident_nodes, blacklist,
-                turn_aware, landmarks, reach_m):
+                turn_aware, landmarks, congested_node_weights, reach_m):
     """
     mode: 'shortest' (distance x blacklist) or 'dynamic' (two-wheeler cost model). Both add turn penalties.
     origins / destinations: lists of Snap (from find_snaps or snap_to_node).
@@ -347,7 +347,7 @@ def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_
         weight, multiplier = length_cost_fn(bl), length_cost_floor(bl)
     else:
         penalties = penalties or build_two_wheeler_penalties()
-        weight = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl)
+        weight = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl, congested_node_weights)
         multiplier = min_cost_multiplier(penalties, graph_mgr, bl)
 
     # access-only roads (service lanes, destination-only streets) are open only for this trip's own first / last stretch
@@ -406,6 +406,7 @@ def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_
         return {"nodes": [], "coords": coords, "distance_m": distance_m, "ridden_edges": [(o.edge[0], o.edge[1])],
                 "duration_s": round(estimate_duration_s(G, [], o, d, distance_m), 1),
                 "origin_snap": o.summary(), "destination_snap": d.summary(),
+                "origin_obj": o, "destination_obj": d,
                 "maneuvers": _direct_maneuvers(G, o, d, distance_m)}
 
     nodes, _, o = result
@@ -423,4 +424,5 @@ def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_
     return {"nodes": nodes, "coords": coords, "distance_m": distance_m, "ridden_edges": ridden,
             "duration_s": round(estimate_duration_s(G, nodes, o, d), 1),
             "origin_snap": o.summary(), "destination_snap": d.summary(),
+            "origin_obj": o, "destination_obj": d,
             "maneuvers": _route_maneuvers(G, nodes, o, d)}

@@ -173,3 +173,19 @@ test('via points: at most 25, spread along the route, none on a very short one',
   assert.equal(live.viaPoints(long).length, 25);
   assert.deepEqual(live.viaPoints([[12.9, 77.5], [12.9005, 77.5], [12.901, 77.5]]), []);
 });
+
+test('via points: smooths heading across short corner-jog segments under 25m', () => {
+  const route = [
+    [12.9000, 77.5000],
+    [12.9050, 77.5000],
+    [12.9050, 77.50004], // ~4.3m East corner jog
+    [12.9135, 77.50004],
+  ];
+  const pts = live.viaPoints(route);
+  assert.ok(pts.length > 0);
+  for (const pt of pts as Array<{ heading?: number }>) {
+    if (typeof pt.heading === 'number') {
+      assert.ok(pt.heading < 20 || pt.heading > 340, `expected North heading near 0, got ${pt.heading}`);
+    }
+  }
+});

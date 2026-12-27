@@ -15,7 +15,7 @@ import {
 } from '@vis.gl/react-google-maps';
 import { easeHeading } from '@/lib/heading';
 import { Loader2 } from 'lucide-react';
-import { LatLng as LatLngType, Point, GPSPosition, RouteMode, RoadIncident } from '@/lib/types';
+import { LatLng as LatLngType, Point, GPSPosition, RouteMode, RoadIncident, TrafficInterval } from '@/lib/types';
 import { darkMapStyle, lightMapStyle } from './googleMapStyles';
 import { LongPressDetector } from '@/lib/longPress';
 
@@ -56,6 +56,8 @@ export interface MapContainerProps {
   turnPoint?: { lat: number; lng: number } | null;
   /** true when displayed inside Android's floating Picture-in-Picture window */
   isInPip?: boolean;
+  /** segment-level Google live traffic intervals for highlighting slow/jammed stretches */
+  trafficIntervals?: TrafficInterval[] | null;
 }
 
 // The project's styled Map ID (Google Cloud Console > Map Management): a vector map whose style has no 3D buildings, so the camera can
@@ -300,6 +302,7 @@ function GoogleMapInner({
   turnPoint = null,
   routePoint = null,
   isInPip = false,
+  trafficIntervals = null,
   droppedPin = null,
   onLongPress,
   onSelectOrigin,
@@ -655,6 +658,31 @@ function GoogleMapInner({
       if (clickListener) google.maps.event.removeListener(clickListener);
     };
   }, [map, traveledCoords, remainingCoords, fullConnectedAlternatePath, selectedRouteType, isNavigating, onSelectRouteType]);
+
+  // Overlay SLOW (amber) and TRAFFIC_JAM (crimson) segments directly on top of the active route while previewing.
+  useEffect(() => {
+    if (!map || isNavigating || !trafficIntervals || trafficIntervals.length === 0) return;
+    const w = getStrokeWeights(Math.round(map.getZoom() ?? 15));
+    const lines: google.maps.Polyline[] = [];
+    for (const seg of trafficIntervals) {
+      if ((seg.speed !== 'SLOW' && seg.speed !== 'TRAFFIC_JAM') || !seg.coords || seg.coords.length < 2) continue;
+      lines.push(
+        new google.maps.Polyline({
+          path: seg.coords.map(([lat, lng]) => ({ lat, lng })),
+          strokeColor: seg.speed === 'TRAFFIC_JAM' ? '#EF4444' : '#F59E0B',
+          strokeOpacity: 0.95,
+          strokeWeight: w.foreground,
+          geodesic: true,
+          zIndex: 25,
+          clickable: false,
+          map,
+        })
+      );
+    }
+    return () => {
+      lines.forEach((l) => l.setMap(null));
+    };
+  }, [map, isNavigating, trafficIntervals]);
 
   // The coming turn, drawn as a white arrow on the route, as Google Maps does.
   const turnLat = turnPoint?.lat;

@@ -15,7 +15,8 @@ const MAX_VIA = 25; // the API's limit
 const RETRY_VIA = 8; // fewer points: fewer chances for one to be misplaced
 const CLEAR_OF_CORNERS_M = 25; // a point at a junction can be matched to the cross street
 const MIN_VIA_SPACING_M = 200;
-const MAX_DISTANCE_MISMATCH = 0.08;
+const MAX_DISTANCE_MISMATCH = 0.05;
+const MAX_DISTANCE_SLACK_M = 60;
 const TIMEOUT_MS = 5000;
 const CACHE_MS = 60000;
 const REFUSED_PAUSE_MS = 5 * 60000; // after Google refuses or fails, stop asking (and paying) for a while
@@ -57,6 +58,20 @@ const spot = (a: LatLng, b: LatLng, t: number): Heading => ({
   heading: headingOf(a, b),
 });
 
+function pointAtAlong(path: LatLng[], along: number[], distM: number): LatLng {
+  if (distM <= 0) return path[0];
+  const total = along[along.length - 1];
+  if (distM >= total) return path[path.length - 1];
+  let idx = 0;
+  while (idx + 1 < along.length - 1 && along[idx + 1] < distM) idx++;
+  const span = along[idx + 1] - along[idx] || 1;
+  const t = Math.min(1, Math.max(0, (distM - along[idx]) / span));
+  return [
+    path[idx][0] + t * (path[idx + 1][0] - path[idx][0]),
+    path[idx][1] + t * (path[idx + 1][1] - path[idx][1]),
+  ];
+}
+
 /** Points spread along the route (never its two ends), moved clear of corners, each with the direction of travel. */
 export function viaPoints(path: LatLng[], max = MAX_VIA): Heading[] {
   if (path.length < 3) return [];
@@ -71,8 +86,15 @@ export function viaPoints(path: LatLng[], max = MAX_VIA): Heading[] {
     while (along[i + 1] < target) i++;
     const length = along[i + 1] - along[i] || 1;
     const margin = Math.min(CLEAR_OF_CORNERS_M, length / 2);
-    const at = Math.min(length - margin, Math.max(margin, target - along[i]));
-    points.push(spot(path[i], path[i + 1], at / length));
+    const segAt = Math.min(length - margin, Math.max(margin, target - along[i]));
+    const posM = along[i] + segAt;
+    const p = pointAtAlong(path, along, posM);
+    // Smooth heading across +-20m when a short OSM vertex sits near the sample so Google does not loop on micro-angles
+    const heading =
+      length >= 25
+        ? headingOf(path[i], path[i + 1])
+        : headingOf(pointAtAlong(path, along, posM - 20), pointAtAlong(path, along, posM + 20));
+    points.push({ lat: p[0], lng: p[1], heading });
   }
   return points;
 }
@@ -121,7 +143,7 @@ export async function liveSeconds(path: LatLng[] | undefined, distanceKm: number
       const route = answer?.routes?.[0];
       const seconds = Math.round(Number(route?.durationMillis) / 1000);
       if (!(seconds > 0)) return null;
-      if (Math.abs(Number(route.distanceMeters) - ours) <= MAX_DISTANCE_MISMATCH * ours + 100) {
+      if (Math.abs(Number(route.distanceMeters) - ours) <= MAX_DISTANCE_MISMATCH * ours + MAX_DISTANCE_SLACK_M) {
         cache.set(key, { at: Date.now(), seconds });
         return seconds;
       }

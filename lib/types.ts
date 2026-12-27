@@ -8,6 +8,13 @@ export interface Point {
 }
 
 export type RouteMode = 'shortest' | 'dynamic' | 'fastest';
+export type SimPeakMode = 'auto' | 'peak' | 'off';
+export type TrafficStatus = 'clear' | 'moderate' | 'heavy' | 'severe';
+
+export interface TrafficInterval {
+  speed: 'NORMAL' | 'SLOW' | 'TRAFFIC_JAM';
+  coords: LatLng[];
+}
 
 export interface TurnManeuver {
   type: 'depart' | 'turn_left' | 'slight_left' | 'straight' | 'slight_right' | 'turn_right' | 'u_turn' | 'arrive';
@@ -39,8 +46,22 @@ export interface RouteResponse {
   arrival?: 'nearest_road' | 'google_approach';
   /** the backend's Google road check of this route */
   road_check?: 'passed' | 'failed' | 'unavailable' | 'off';
-  /** where the time shown comes from: Google's live traffic along this route, or one common pace (lib/routeTiming.ts) */
-  time_source?: 'live' | 'estimate';
+  /** where the time shown comes from: Google's live traffic, peak-hour simulation, or one common pace */
+  time_source?: 'live' | 'estimate' | 'peak_sim';
+  /** free-flow zero-traffic baseline duration in seconds */
+  static_duration_s?: number;
+  /** worst-case peak-hour ceiling duration in seconds (e.g. for "up to 30 min") */
+  peak_max_duration_s?: number;
+  /** severity bucket derived from live delay / peak congestion */
+  traffic_status?: TrafficStatus;
+  /** concise user-facing traffic status string */
+  traffic_label?: string;
+  peak_active?: boolean;
+  sim_peak_mode?: SimPeakMode;
+  jams_count?: number;
+  slow_segments_count?: number;
+  signals_count?: number;
+  traffic_intervals?: TrafficInterval[];
   /** 'direct': Dynamic mode is showing the direct route because live traffic makes it quicker */
   route_choice?: 'direct';
   /** true when the app had to estimate duration_s because the backend sent none */

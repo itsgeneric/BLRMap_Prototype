@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useState, useEffect, useRef } from 'react';
-import { Navigation, Eye, List, ChevronUp, ChevronDown, Check, Zap, ArrowRight } from 'lucide-react';
-import { RouteResponse, RouteMode } from '@/lib/types';
+import { Navigation, Eye, List, ChevronUp, ChevronDown, Check, Zap } from 'lucide-react';
+import { RouteResponse, RouteMode, TrafficStatus } from '@/lib/types';
 import { formatDistance, maneuverTitle } from '@/lib/geo';
 import { maneuverIcon } from './TurnByTurnBanner';
 import { routeMinutes } from '@/lib/eta';
@@ -17,6 +17,42 @@ interface BottomActionBarProps {
   isOriginMyLocation: boolean;
   onStartNavigation: (chosenRoute?: 'shortest' | 'dynamic') => void;
   onStartPreview: (chosenRoute?: 'shortest' | 'dynamic') => void;
+}
+
+function sourceLabel(source?: RouteResponse['time_source']): string {
+  if (source === 'live') return 'Live traffic';
+  if (source === 'peak_sim') return 'Peak Sim';
+  return 'Estimate';
+}
+
+function sourcePillClass(source?: RouteResponse['time_source']): string {
+  if (source === 'live') return 'text-emerald-400 bg-emerald-500/10 border-emerald-500/25';
+  if (source === 'peak_sim') return 'text-orange-300 bg-orange-500/15 border-orange-500/30';
+  return 'text-slate-400 bg-slate-500/10 border-slate-500/20';
+}
+
+function trafficStatusText(status?: TrafficStatus): string | null {
+  if (status === 'severe') return 'Traffic very bad';
+  if (status === 'heavy') return 'Traffic bad';
+  if (status === 'moderate') return 'Moderate traffic';
+  if (status === 'clear') return 'Traffic clear';
+  return null;
+}
+
+function trafficStatusClass(status?: TrafficStatus): string {
+  if (status === 'severe') return 'text-rose-300 bg-rose-500/15 border-rose-500/35';
+  if (status === 'heavy') return 'text-orange-300 bg-orange-500/15 border-orange-500/35';
+  if (status === 'moderate') return 'text-amber-300 bg-amber-500/15 border-amber-500/30';
+  return 'text-emerald-300 bg-emerald-500/10 border-emerald-500/25';
+}
+
+function peakMaxMinutes(route: RouteResponse | null | undefined, currentMins: number): number | null {
+  if (!route?.peak_max_duration_s || route.peak_max_duration_s <= 0) return null;
+  const maxMins = Math.max(1, Math.round(route.peak_max_duration_s / 60));
+  if (maxMins > currentMins || route.traffic_status === 'heavy' || route.traffic_status === 'severe' || route.sim_peak_mode === 'peak') {
+    return maxMins;
+  }
+  return null;
 }
 
 export const BottomActionBar: React.FC<BottomActionBarProps> = ({
@@ -73,19 +109,30 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
 
   const timeDiffMins = Math.abs(shortestDurationMins - dynamicDurationMins);
   const isDynamicFaster = dynamicDurationMins < shortestDurationMins;
-  const isShortestFaster = shortestDurationMins < dynamicDurationMins;
+
+  const sPeakMins = peakMaxMinutes(shortestRouteData, shortestDurationMins);
+  const dPeakMins = peakMaxMinutes(dynamicRouteData, dynamicDurationMins);
+  const peakDiffMins =
+    shortestRouteData?.peak_max_duration_s && dynamicRouteData?.peak_max_duration_s
+      ? Math.max(
+          0,
+          Math.max(1, Math.round(shortestRouteData.peak_max_duration_s / 60)) -
+            Math.max(1, Math.round(dynamicRouteData.peak_max_duration_s / 60))
+        )
+      : 0;
+
+  const singlePeakMax = peakMaxMinutes(routeData, currentDurationMins);
+  const singleTrafficText = trafficStatusText(routeData.traffic_status);
 
   const handlePreviewClick = (chosen?: 'shortest' | 'dynamic') => {
     if (typeof window !== 'undefined' && 'vibrate' in navigator) navigator.vibrate(8);
     setShowSteps(!showSteps);
-    // Selecting a route for preview confirms the choice → hides the ghost line
     if (chosen && onSelectRouteType) onSelectRouteType(chosen);
     onStartPreview(chosen);
   };
 
   const handleStartClick = (chosen?: 'shortest' | 'dynamic') => {
     if (typeof window !== 'undefined' && 'vibrate' in navigator) navigator.vibrate(12);
-    // Starting navigation confirms the route choice → hides the ghost line
     if (chosen && onSelectRouteType) onSelectRouteType(chosen);
     onStartNavigation(chosen);
   };
@@ -101,15 +148,19 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
         {/* FASTEST COMPARE MODE: Dual Interactive Route Cards */}
         {isFastestMode && shortestRouteData && dynamicRouteData ? (
           <div className="space-y-2">
-            <div className="flex items-center justify-between text-[11px] font-mono font-bold text-slate-400">
-              <span className="flex items-center gap-1 text-amber-400">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-mono font-bold text-slate-400">
+              <span className="flex items-center gap-1 text-amber-400 shrink-0">
                 <span>⚡ Comparing Routes</span>
               </span>
-              <span>
+              <span className="text-right truncate">
                 {timeDiffMins > 0 ? (
                   <span className={isDynamicFaster ? 'text-pink-400' : 'text-sky-400'}>
-                    {isDynamicFaster ? `Dynamic saves ${timeDiffMins} min` : `Shortest saves ${timeDiffMins} min`}
+                    {isDynamicFaster
+                      ? `Dynamic saves ${timeDiffMins} min${peakDiffMins > timeDiffMins ? ` · up to ${peakDiffMins} min in peak` : ''}`
+                      : `Shortest saves ${timeDiffMins} min${peakDiffMins > 0 ? ` · Dynamic saves up to ${peakDiffMins} min in peak` : ''}`}
                   </span>
+                ) : peakDiffMins > 0 ? (
+                  <span className="text-pink-400">Similar now · Dynamic saves up to {peakDiffMins} min in peak</span>
                 ) : (
                   <span className="text-slate-400">Similar travel time</span>
                 )}
@@ -148,8 +199,22 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-400 mt-0.5 truncate font-medium">
-                  Direct · {shortestRouteData.time_source === 'live' ? 'Live traffic' : 'Estimate'}
+                  Direct · {sourceLabel(shortestRouteData.time_source)}
                 </div>
+                {(sPeakMins !== null || shortestRouteData.traffic_status) && (
+                  <div className="mt-1 flex flex-wrap items-center gap-1 text-[9px] font-bold">
+                    {sPeakMins !== null && (
+                      <span className="px-1.5 py-0.5 rounded bg-orange-500/15 text-orange-300 border border-orange-500/30 font-mono">
+                        Up to {sPeakMins} min peak
+                      </span>
+                    )}
+                    {trafficStatusText(shortestRouteData.traffic_status) && (
+                      <span className={`px-1.5 py-0.5 rounded border ${trafficStatusClass(shortestRouteData.traffic_status)}`}>
+                        {trafficStatusText(shortestRouteData.traffic_status)}
+                      </span>
+                    )}
+                  </div>
+                )}
               </button>
 
               {/* Dynamic Traffic Route Card */}
@@ -182,8 +247,24 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-400 mt-0.5 truncate font-medium">
-                  2-wheeler · {dynamicRouteData.time_source === 'live' ? 'Live traffic' : 'Estimate'}
+                  2-wheeler · {sourceLabel(dynamicRouteData.time_source)}
                 </div>
+                {(dPeakMins !== null || dynamicRouteData.traffic_label || dynamicRouteData.traffic_status) && (
+                  <div className="mt-1 flex flex-wrap items-center gap-1 text-[9px] font-bold">
+                    {dPeakMins !== null && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 border border-slate-600/60 font-mono">
+                        Up to {dPeakMins} min peak
+                      </span>
+                    )}
+                    {dynamicRouteData.traffic_status && (
+                      <span className={`px-1.5 py-0.5 rounded border ${trafficStatusClass(dynamicRouteData.traffic_status)}`}>
+                        {(dynamicRouteData.congested_nodes_avoided ?? 0) > 0 && dynamicRouteData.traffic_status === 'clear'
+                          ? `Avoids ${dynamicRouteData.congested_nodes_avoided} jams`
+                          : trafficStatusText(dynamicRouteData.traffic_status)}
+                      </span>
+                    )}
+                  </div>
+                )}
               </button>
             </div>
           </div>
@@ -191,24 +272,35 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
           /* STANDARD SINGLE ROUTE HEADER */
           <div className="flex items-center justify-between gap-2 sm:gap-2.5">
             <div className="min-w-0 flex-1">
-              <div className="flex items-baseline gap-1.5 sm:gap-2">
+              <div className="flex flex-wrap items-baseline gap-1.5 sm:gap-2">
                 <span className="text-xl sm:text-2xl font-black text-white font-mono">
                   {currentDurationMins} min
                 </span>
                 <span className="text-xs sm:text-sm font-bold text-slate-300 font-mono">
                   ({distanceKm.toFixed(1)} km)
                 </span>
-                {/* "Live traffic" only when this number is Google's live time for this route */}
                 <span
-                  className={`text-[9px] sm:text-[11px] font-bold px-1.5 py-0.5 rounded-md border ${
-                    routeData.time_source === 'live'
-                      ? 'text-pink-400 bg-pink-500/10 border-pink-500/20'
-                      : 'text-slate-400 bg-slate-500/10 border-slate-500/20'
-                  }`}
+                  className={`text-[9px] sm:text-[11px] font-bold px-1.5 py-0.5 rounded-md border ${sourcePillClass(routeData.time_source)}`}
                 >
-                  {routeData.time_source === 'live' ? 'Live traffic' : 'Estimate'}
+                  {sourceLabel(routeData.time_source)}
                 </span>
+                {singleTrafficText && (
+                  <span className={`text-[9px] sm:text-[11px] font-bold px-1.5 py-0.5 rounded-md border ${trafficStatusClass(routeData.traffic_status)}`}>
+                    {singleTrafficText}
+                  </span>
+                )}
               </div>
+              {singlePeakMax !== null && (
+                <div className="text-[11px] text-orange-300 font-semibold mt-0.5 flex items-center gap-1.5 truncate font-mono">
+                  <span>Up to {singlePeakMax} min in peak</span>
+                  {routeData.traffic_label && (
+                    <>
+                      <span className="text-slate-500">•</span>
+                      <span className="text-slate-300 font-sans truncate">{routeData.traffic_label}</span>
+                    </>
+                  )}
+                </div>
+              )}
               <div className="text-[11px] sm:text-xs text-slate-400 font-medium mt-0.5 flex items-center gap-1.5 truncate">
                 <span className="capitalize text-slate-200 font-semibold">
                   {mode === 'shortest' ? 'Shortest Distance' : routeData.route_choice === 'direct' ? 'Direct is quicker now' : 'Dynamic BLR Route'}

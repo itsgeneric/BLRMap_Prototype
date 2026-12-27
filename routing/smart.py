@@ -16,7 +16,15 @@ it is avoiding traffic, and the direct route is used: going through the jam beat
 Guarantee: a Dynamic route is never longer than the budget. Reported incidents (crash, flood ...) are part of the
 direct route too, so avoiding one is never cut off by the budget.
 """
-from core.config import MAX_DETOUR_RATIO, DETOUR_SLACK_M, PREFERENCE_LEVELS
+from core.config import (
+    DETOUR_SLACK_M,
+    MAIN_ROAD_TYPES,
+    MAX_DETOUR_RATIO,
+    PEAK_DETOUR_SLACK_M,
+    PEAK_MAX_DETOUR_RATIO,
+    PEAK_ROAD_CONGESTION_FACTOR,
+    PREFERENCE_LEVELS,
+)
 from routing.snapping import plan_route
 
 
@@ -28,8 +36,23 @@ def blend_penalties(penalties, level):
     }
 
 
-def detour_budget_m(direct_m):
-    return max(direct_m * MAX_DETOUR_RATIO, direct_m + DETOUR_SLACK_M)
+def apply_peak_penalties(penalties):
+    """Scales main-road penalties by Bengaluru peak congestion factors while preserving inner roads."""
+    scaled = {}
+    for key, value in penalties.items():
+        if str(key).startswith('_') or key not in MAIN_ROAD_TYPES:
+            scaled[key] = value
+        else:
+            factor = PEAK_ROAD_CONGESTION_FACTOR.get(key, 1.5)
+            # Amplify main-road impedance proportionally to peak slowdown ratio
+            scaled[key] = round(float(value) * (0.85 + 0.35 * factor), 4)
+    return scaled
+
+
+def detour_budget_m(direct_m, peak_active: bool = False):
+    ratio = PEAK_MAX_DETOUR_RATIO if peak_active else MAX_DETOUR_RATIO
+    slack = PEAK_DETOUR_SLACK_M if peak_active else DETOUR_SLACK_M
+    return max(direct_m * ratio, direct_m + slack)
 
 
 def _uses(plan, congested_nodes):
@@ -38,32 +61,51 @@ def _uses(plan, congested_nodes):
 
 
 def plan_smart(G, graph_mgr, origins, destinations, penalties, congested_nodes=None, incident_nodes=None,
-               landmarks=None, blacklist=None):
+               landmarks=None, blacklist=None, congested_node_weights=None, peak_active: bool = False):
     """
     Same inputs and result as snapping.plan_route(mode='dynamic'), plus:
         preference_level     1.0 = full inner-road preference ... 0.0 = the most direct route
         direct_distance_m    length of the most direct route, which the budget is measured against
         through_traffic      True when the chosen route passes through reported congestion
     """
-    common = dict(incident_nodes=incident_nodes, blacklist=blacklist, landmarks=landmarks)
+    effective_penalties = apply_peak_penalties(penalties) if peak_active else penalties
+    common = dict(
+        incident_nodes=incident_nodes,
+        blacklist=blacklist,
+        landmarks=None if peak_active else landmarks,
+        congested_node_weights=congested_node_weights,
+    )
 
-    def plan(level, jams):
-        return plan_route(G, graph_mgr, "dynamic", origins, destinations,
-                          penalties=blend_penalties(penalties, level), congested_nodes=jams, **common)
+    def plan(level, jams, use_weights=True):
+        return plan_route(
+            G,
+            graph_mgr,
+            "dynamic",
+            origins,
+            destinations,
+            penalties=blend_penalties(effective_penalties, level),
+            congested_nodes=jams,
+            incident_nodes=incident_nodes,
+            blacklist=blacklist,
+            landmarks=common["landmarks"],
+            congested_node_weights=congested_node_weights if use_weights else None,
+        )
 
-    direct = plan(0.0, None)
-    budget = detour_budget_m(direct["distance_m"])
+    direct = plan(0.0, None, use_weights=False)
+    budget = detour_budget_m(direct["distance_m"], peak_active=peak_active)
 
+    has_congestion = bool(congested_nodes) or bool(congested_node_weights)
     chosen, level_used = direct, 0.0
     for level in PREFERENCE_LEVELS:
-        candidate = direct if level == 0.0 and not congested_nodes else plan(level, congested_nodes)
+        candidate = direct if level == 0.0 and not has_congestion else plan(level, congested_nodes, use_weights=True)
         if candidate["distance_m"] <= budget:
             chosen, level_used = candidate, level
             break
 
+    avoid_pool = set(congested_nodes or ()) | {n for n, w in (congested_node_weights or {}).items() if w > 1.0}
     return {
         **chosen,
         "preference_level": level_used,
         "direct_distance_m": direct["distance_m"],
-        "through_traffic": bool(congested_nodes) and _uses(chosen, congested_nodes),
+        "through_traffic": bool(avoid_pool) and _uses(chosen, avoid_pool),
     }
