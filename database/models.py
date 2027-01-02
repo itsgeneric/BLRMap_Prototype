@@ -83,3 +83,50 @@ class IncidentVerify(BaseModel):
     vote: str  # "yes" or "no"
     session_id: Optional[str] = None
 
+
+# ---------------------------------------------------------------------------
+# Crowdsourced route recording models ("Know a shorter route? Record")
+# ---------------------------------------------------------------------------
+
+class RecordedPointIn(BaseModel):
+    lat: float
+    lng: float
+    t_ms: int
+    elapsed_s: float = 0.0
+    speed_mps: Optional[float] = None
+    heading: Optional[float] = None
+    accuracy_m: Optional[float] = None
+
+
+class RecordedRouteBaselineIn(BaseModel):
+    shortest_distance_km: Optional[float] = None
+    shortest_duration_s: Optional[float] = None
+    shortest_path: Optional[List[List[float]]] = None
+    dynamic_distance_km: Optional[float] = None
+    dynamic_duration_s: Optional[float] = None
+
+
+class RecordedRouteStartPayload(BaseModel):
+    session_id: str
+    origin: PlaceInfo
+    destination: PlaceInfo
+    sim_peak_mode: str = "auto"
+    baseline: Optional[RecordedRouteBaselineIn] = None
+
+
+class RecordedRoutePointsPayload(BaseModel):
+    batch_seq: int = 0
+    points: List[RecordedPointIn] = Field(default_factory=list)
+
+
+class RecordedRouteCompletePayload(BaseModel):
+    actual_duration_secs: int
+    moving_duration_secs: Optional[int] = None
+    stopped_duration_secs: Optional[int] = None
+    recorded_distance_km: Optional[float] = None
+    tags: List[str] = Field(default_factory=list)
+    surface_rating: Optional[str] = None
+    note: Optional[str] = None
+    final_points: List[RecordedPointIn] = Field(default_factory=list)
+    final_batch_seq: Optional[int] = None
+

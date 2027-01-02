@@ -318,13 +318,14 @@ def _edge_cost(weight, G, snap):
 
 
 def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, congested_nodes=None,
-               incident_nodes=None, blacklist=None, turn_aware=True, landmarks=None, congested_node_weights=None):
+               incident_nodes=None, blacklist=None, turn_aware=True, landmarks=None, congested_node_weights=None,
+               shortcut_edge_bonus=None):
     """
     Plans the trip. Access-only roads are open within ACCESS_ONLY_REACH_M of the pins; for a place deeper inside a large
     campus or estate, where that finds no way in, the whole connected cluster is opened. See _plan_route for the rest.
     """
     args = (G, graph_mgr, mode, origins, destinations, penalties, congested_nodes, incident_nodes, blacklist,
-            turn_aware, landmarks, congested_node_weights)
+            turn_aware, landmarks, congested_node_weights, shortcut_edge_bonus)
     try:
         return _plan_route(*args, reach_m=ACCESS_ONLY_REACH_M)
     except nx.NetworkXNoPath:
@@ -332,7 +333,7 @@ def plan_route(G, graph_mgr, mode, origins, destinations, penalties=None, conges
 
 
 def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_nodes, incident_nodes, blacklist,
-                turn_aware, landmarks, congested_node_weights, reach_m):
+                turn_aware, landmarks, congested_node_weights, shortcut_edge_bonus, reach_m):
     """
     mode: 'shortest' (distance x blacklist) or 'dynamic' (two-wheeler cost model). Both add turn penalties.
     origins / destinations: lists of Snap (from find_snaps or snap_to_node).
@@ -347,8 +348,8 @@ def _plan_route(G, graph_mgr, mode, origins, destinations, penalties, congested_
         weight, multiplier = length_cost_fn(bl), length_cost_floor(bl)
     else:
         penalties = penalties or build_two_wheeler_penalties()
-        weight = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl, congested_node_weights)
-        multiplier = min_cost_multiplier(penalties, graph_mgr, bl)
+        weight = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl, congested_node_weights, shortcut_edge_bonus)
+        multiplier = min_cost_multiplier(penalties, graph_mgr, bl, shortcut_edge_bonus)
 
     # access-only roads (service lanes, destination-only streets) are open only for this trip's own first / last stretch
     weight = gate_access(weight, allowed_access_edges(G, list(origins) + list(destinations), reach_m))

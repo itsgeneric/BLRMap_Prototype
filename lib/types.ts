@@ -16,6 +16,61 @@ export interface TrafficInterval {
   coords: LatLng[];
 }
 
+export interface CommunityShortcutRef {
+  id?: string;
+  road_names: string[];
+  sample_count: number;
+  avg_saved_s: number;
+  avg_saved_m: number;
+  coords: LatLng[];
+}
+
+export type RecordingPhase = 'idle' | 'setup' | 'recording' | 'review' | 'saving';
+
+export interface RecordedPoint {
+  lat: number;
+  lng: number;
+  t_ms: number;
+  elapsed_s: number;
+  speed_mps: number | null;
+  heading: number | null;
+  accuracy_m: number | null;
+}
+
+export interface RecordedCompleteResponse {
+  status: 'ok' | 'rejected' | 'error';
+  record_id?: string;
+  message?: string;
+  timings?: {
+    total_duration_secs: number;
+    moving_duration_secs: number;
+    stopped_duration_secs: number;
+    recorded_distance_km: number;
+    avg_speed_kmh: number;
+    moving_avg_speed_kmh: number;
+    max_speed_kmh: number;
+  };
+  matched_summary?: {
+    match_confidence: number;
+    roads_matched: number;
+    unmatched_gaps_count: number;
+    wrong_way_edges_count: number;
+  };
+  baseline_comparison?: {
+    distance_saved_vs_shortest_m?: number | null;
+    time_saved_vs_shortest_s?: number | null;
+    beat_app_dynamic?: boolean | null;
+  };
+  shortcuts_saved?: Array<{
+    id?: string;
+    verified: boolean;
+    road_names: string[];
+    sample_count: number;
+    avg_saved_s: number;
+    avg_saved_m: number;
+  }>;
+}
+
 export interface TurnManeuver {
   type: 'depart' | 'turn_left' | 'slight_left' | 'straight' | 'slight_right' | 'turn_right' | 'u_turn' | 'arrive';
   instruction: string;
@@ -62,6 +117,7 @@ export interface RouteResponse {
   slow_segments_count?: number;
   signals_count?: number;
   traffic_intervals?: TrafficInterval[];
+  community_shortcuts_used?: CommunityShortcutRef[];
   /** 'direct': Dynamic mode is showing the direct route because live traffic makes it quicker */
   route_choice?: 'direct';
   /** true when the app had to estimate duration_s because the backend sent none */

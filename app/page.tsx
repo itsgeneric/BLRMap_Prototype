@@ -28,18 +28,20 @@ import { useNavigationEngine } from '@/hooks/useNavigationEngine';
 import { useTripEta } from '@/hooks/useTripEta';
 import { voiceGuidance } from '@/lib/speech';
 import { startTrip, completeTrip, reportReroute } from '@/lib/tripTracker';
+import { useRouteRecorder } from '@/hooks/useRouteRecorder';
 
 import { TopSearchBar } from '@/components/Navigation/TopSearchBar';
 import { ModeSelector } from '@/components/Navigation/ModeSelector';
 import { TurnByTurnBanner } from '@/components/Navigation/TurnByTurnBanner';
 import { NavigationFooter } from '@/components/Navigation/NavigationFooter';
 import { BottomActionBar } from '@/components/Navigation/BottomActionBar';
+import { RecordRoutePanel } from '@/components/Recording/RecordRoutePanel';
 import { ToastContainer } from '@/components/UI/Toast';
 import { ArrivalModal } from '@/components/Navigation/ArrivalModal';
 import { IncidentReportModal } from '@/components/Navigation/IncidentReportModal';
 import { PlaceSheet } from '@/components/Navigation/PlaceSheet';
 import { PipOverlay } from '@/components/Navigation/PipOverlay';
-import { Loader2, Bike } from 'lucide-react';
+import { Loader2, Bike, Route as RouteIcon } from 'lucide-react';
 
 // Dynamic SSR-disabled GoogleMapContainer
 const MapContainer = dynamic(
@@ -166,6 +168,28 @@ export default function NavigationApp() {
 
   const gpsRef = useRef(realGpsPosition);
   gpsRef.current = realGpsPosition;
+
+  const clearRecordedTripState = useCallback(() => {
+    if (routeAbortControllerRef.current) routeAbortControllerRef.current.abort();
+    latestRoute.current.invalidate();
+    latestGpsOrigin.current.invalidate();
+    setLoading(false);
+    setOrigin(null);
+    setDestination(null);
+    setRouteData(null);
+    setShortestRouteData(null);
+    setDynamicRouteData(null);
+    setRouteFor('');
+    setDroppedPin(null);
+    setActiveInput('origin');
+  }, []);
+
+  const recorder = useRouteRecorder({
+    gpsPosition: realGpsPosition,
+    simPeak,
+    onNotify: addToast,
+    onSessionEnd: clearRecordedTripState,
+  });
 
   // Check if Origin is user's current live location
   const isOriginMyLocation = useMemo(() => {
@@ -342,7 +366,8 @@ export default function NavigationApp() {
       routeAbortControllerRef.current.abort();
     }
 
-    if (!origin || !destination) {
+    // While recording (or setting up a custom shortcut recording), do NOT compute or show normal routes on the map.
+    if (recorder.phase !== 'idle' || !origin || !destination) {
       latestRoute.current.invalidate();
       setLoading(false);
       setRouteData(null);
@@ -406,7 +431,7 @@ export default function NavigationApp() {
     } finally {
       if (latestRoute.current.isCurrent(token)) setLoading(false);
     }
-  }, [origin, destination, mode, simPeak, addToast, notifySnap]);
+  }, [origin, destination, mode, simPeak, recorder.phase, addToast, notifySnap]);
 
   /**
    * Reroute from an arbitrary GPS position to the destination.
@@ -519,12 +544,16 @@ export default function NavigationApp() {
 
   // Select Origin Handler
   const handleSelectOrigin = useCallback((loc: Point | null) => {
+    if (recorder.phase !== 'idle' && loc !== null) {
+      addToast('Start location stays on your current GPS while recording a route.', 'info', 3000);
+      return;
+    }
     latestGpsOrigin.current.invalidate();
     setOrigin(loc);
     if (loc && !destination) {
       setActiveInput('destination');
     }
-  }, [destination]);
+  }, [destination, recorder.phase, addToast]);
 
   // Use Current GPS as Origin
   const handleUseGpsOrigin = useCallback(async () => {
@@ -546,6 +575,31 @@ export default function NavigationApp() {
       addToast('Could not acquire GPS position. Ensure location services are enabled.', 'error');
     }
   }, [getCurrentLocation, destination, addToast]);
+
+  // Enter "Know a shorter route? Record" mode: clear any previous route and anchor Start onto the rider's own live GPS.
+  const handleOpenRecorder = useCallback(() => {
+    if (routeAbortControllerRef.current) routeAbortControllerRef.current.abort();
+    latestRoute.current.invalidate();
+    setLoading(false);
+    setRouteData(null);
+    setShortestRouteData(null);
+    setDynamicRouteData(null);
+    setDroppedPin(null);
+
+    if (realGpsPosition?.lat && realGpsPosition?.lng) {
+      setOrigin({
+        lat: realGpsPosition.lat,
+        lng: realGpsPosition.lng,
+        name: 'My Location',
+        address: 'Current GPS Location',
+      });
+    } else {
+      setOrigin(null);
+    }
+    void handleUseGpsOrigin();
+    setActiveInput('destination');
+    recorder.openSetup();
+  }, [realGpsPosition, handleUseGpsOrigin, recorder]);
 
   // Select Destination Handler: with no start chosen yet, start from the rider's own location
   const handleSelectDestination = useCallback(
@@ -582,15 +636,22 @@ export default function NavigationApp() {
   const handlePinAction = useCallback(
     (action: PinAction) => {
       if (!droppedPin) return;
+      if (recorder.phase !== 'idle' && action === 'start_here') {
+        setDroppedPin(null);
+        addToast('Start location is locked to your live GPS while recording.', 'info', 3000);
+        return;
+      }
       const next = applyPinAction(action, droppedPin, { origin, destination });
       setDroppedPin(null);
       latestGpsOrigin.current.invalidate();
-      setOrigin(next.origin);
+      if (recorder.phase === 'idle') {
+        setOrigin(next.origin);
+      }
       setDestination(next.destination);
-      if (next.needGpsOrigin) void handleUseGpsOrigin();
+      if (next.needGpsOrigin && recorder.phase === 'idle') void handleUseGpsOrigin();
       else if (next.origin && !next.destination) setActiveInput('destination');
     },
-    [droppedPin, origin, destination, handleUseGpsOrigin]
+    [droppedPin, origin, destination, handleUseGpsOrigin, recorder.phase, addToast]
   );
 
   // Start Navigation Handlers
@@ -745,12 +806,10 @@ export default function NavigationApp() {
         origin={origin}
         destination={destination}
         activeInput={activeInput}
-        routePath={routeData?.path || null}
+        routePath={recorder.phase !== 'idle' ? null : routeData?.path || null}
         alternateRoutePath={
-          // Only show the ghost alternate route while both routes are loaded
-          // AND the user has NOT yet confirmed/selected one of them.
-          // Once user taps a route card => hasConfirmedRoute=true => ghost disappears.
-          mode === 'fastest' && shortestRouteData && dynamicRouteData && !hasConfirmedRoute
+          // Only show the ghost alternate route while both routes are loaded, unconfirmed, and NOT recording
+          recorder.phase === 'idle' && mode === 'fastest' && shortestRouteData && dynamicRouteData && !hasConfirmedRoute
             ? selectedRouteType === 'dynamic'
               ? shortestRouteData?.path
               : dynamicRouteData?.path
@@ -774,8 +833,15 @@ export default function NavigationApp() {
         mode={mode}
         isFollowingCamera={isFollowingCamera}
         isNavigating={isNavigating}
+        isRecording={recorder.phase === 'recording'}
         isInPip={isInPip}
-        trafficIntervals={isNavigating ? null : routeData?.traffic_intervals}
+        trafficIntervals={isNavigating || recorder.phase !== 'idle' ? null : routeData?.traffic_intervals}
+        recordedPath={recorder.phase === 'recording' || recorder.phase === 'review' ? recorder.recordedPath : null}
+        communityShortcutCoords={
+          isNavigating || recorder.phase !== 'idle'
+            ? null
+            : routeData?.community_shortcuts_used?.map((s) => s.coords).filter((c) => c.length >= 2) ?? null
+        }
         activeIncidents={activeIncidents}
         droppedPin={droppedPin}
         onLongPress={handleLongPress}
@@ -826,10 +892,29 @@ export default function NavigationApp() {
                   <ModeSelector mode={mode} onSelectMode={setMode} simPeak={simPeak} onToggleSimPeak={toggleSimPeak} />
                 </div>
               )}
+
+              {/* Crowdsourced shortcut recording entry */}
+              {!isNavigating && recorder.phase === 'idle' && (
+                <div className="flex justify-center">
+                  <button
+                    type="button"
+                    onClick={handleOpenRecorder}
+                    className="px-3 py-1 rounded-full bg-[#0f172a]/90 hover:bg-slate-800 border border-emerald-500/40 text-emerald-300 text-[11px] font-bold flex items-center gap-1.5 shadow-md transition cursor-pointer active:scale-95"
+                  >
+                    <RouteIcon className="w-3 h-3 text-emerald-400" />
+                    <span>Know a shorter route? Record</span>
+                    {recorder.savedCount > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 text-[10px] font-mono">
+                        {recorder.savedCount}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
 
-            {/* Search Bar Input (When not navigating) */}
-            {!isNavigating && (
+            {/* Search Bar Input (When not navigating and not mid-recording) */}
+            {!isNavigating && recorder.phase !== 'recording' && (
               <div className="pointer-events-auto">
                 <TopSearchBar
                   origin={origin}
@@ -840,6 +925,7 @@ export default function NavigationApp() {
                   onSelectDestination={handleSelectDestination}
                   onUseGpsOrigin={handleUseGpsOrigin}
                   gpsLoading={isLocating}
+                  lockOriginToGps={recorder.phase !== 'idle'}
                   onSwap={() => {
                     latestGpsOrigin.current.invalidate();
                     const temp = origin;
@@ -849,11 +935,11 @@ export default function NavigationApp() {
                   onClear={() => {
                     latestGpsOrigin.current.invalidate();
                     setDroppedPin(null);
-                    setOrigin(null);
+                    if (recorder.phase === 'idle') setOrigin(null);
                     setDestination(null);
                     setRouteData(null);
-                    setActiveInput('origin');
-                    handleEndNavigation();
+                    setActiveInput(recorder.phase === 'idle' ? 'origin' : 'destination');
+                    if (recorder.phase === 'idle') handleEndNavigation();
                   }}
                   isNavigating={isNavigating}
                 />
@@ -888,6 +974,25 @@ export default function NavigationApp() {
                   isFollowingCamera={isFollowingCamera}
                   onRecenter={handleRecenter}
                   onEndNavigation={handleEndNavigation}
+                />
+              </div>
+            ) : recorder.phase !== 'idle' ? (
+              <div className="pointer-events-auto">
+                <RecordRoutePanel
+                  phase={recorder.phase}
+                  origin={origin}
+                  destination={destination}
+                  snapshot={recorder.snapshot}
+                  elapsedSec={recorder.elapsedSec}
+                  speedKmh={trip.speedKmh}
+                  onStartRecording={() => {
+                    if (origin && destination) {
+                      void recorder.startRecording(origin, destination);
+                    }
+                  }}
+                  onStopAndReview={() => void recorder.stopAndReview()}
+                  onSaveRecording={(tags, surface, note) => void recorder.saveRecording(tags, surface, note)}
+                  onCancel={() => void recorder.closeRecorder()}
                 />
               </div>
             ) : (

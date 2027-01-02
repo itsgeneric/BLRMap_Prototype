@@ -28,6 +28,7 @@ interface TopSearchBarProps {
   onUseGpsOrigin?: () => void;
   gpsLoading?: boolean;
   isNavigating?: boolean;
+  lockOriginToGps?: boolean;
 }
 
 const RECENT_SEARCHES_KEY = 'blr_nav_recent_searches_v3';
@@ -52,6 +53,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
   onUseGpsOrigin,
   gpsLoading = false,
   isNavigating = false,
+  lockOriginToGps = false,
 }) => {
   const [fromQuery, setFromQuery] = useState('');
   const [toQuery, setToQuery] = useState('');
@@ -210,15 +212,25 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
             <div className="relative flex items-center">
               <input
                 type="text"
-                value={fromQuery}
-                onChange={(e) => handleQueryChange(e.target.value, 'origin')}
+                readOnly={lockOriginToGps}
+                value={lockOriginToGps ? (origin ? 'My Location (Your GPS)' : 'Locating your GPS...') : fromQuery}
+                onChange={(e) => {
+                  if (!lockOriginToGps) handleQueryChange(e.target.value, 'origin');
+                }}
                 onFocus={() => {
+                  if (lockOriginToGps) {
+                    setFocusedField('destination');
+                    if (setActiveInput) setActiveInput('destination');
+                    return;
+                  }
                   setFocusedField('origin');
                   if (setActiveInput) setActiveInput('origin');
                 }}
-                placeholder="Choose start"
+                placeholder={lockOriginToGps ? 'Your current GPS location' : 'Choose start'}
                 className={`w-full bg-[#090d16] border text-xs sm:text-xs text-slate-100 placeholder:text-slate-500 pl-3 pr-20 sm:pr-20 py-1.5 sm:py-1.5 rounded-xl sm:rounded-xl outline-none transition duration-150 ${
-                  focusedField === 'origin' || activeInput === 'origin'
+                  lockOriginToGps
+                    ? 'border-emerald-500/40 text-emerald-300 cursor-not-allowed'
+                    : focusedField === 'origin' || activeInput === 'origin'
                     ? 'border-sky-400 ring-2 ring-sky-500/25 bg-[#060910]'
                     : 'border-slate-800 hover:border-slate-700'
                 }`}
@@ -229,7 +241,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
                 <button
                   type="button"
                   onClick={onUseGpsOrigin}
-                  title="Use current GPS location"
+                  title="Refresh your live GPS start point"
                   className="absolute right-0.5 min-h-[30px] px-2.5 bg-sky-500/10 hover:bg-sky-500/20 active:bg-sky-500/30 text-sky-400 border border-sky-500/30 rounded-lg sm:rounded-lg text-[10px] sm:text-[10px] font-bold flex items-center gap-1 transition active:scale-95 cursor-pointer shrink-0"
                 >
                   {gpsLoading ? (
@@ -390,7 +402,7 @@ export const TopSearchBar: React.FC<TopSearchBarProps> = ({
           </div>
 
           {/* Swap Button */}
-          {onSwap && (
+          {onSwap && !lockOriginToGps && (
             <button
               type="button"
               onClick={onSwap}

@@ -263,6 +263,11 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                           : trafficStatusText(dynamicRouteData.traffic_status)}
                       </span>
                     )}
+                    {(dynamicRouteData.community_shortcuts_used?.length ?? 0) > 0 && (
+                      <span className="px-1.5 py-0.5 rounded border bg-teal-500/15 text-teal-300 border-teal-400/35">
+                        Rider Shortcut ({dynamicRouteData.community_shortcuts_used![0].sample_count})
+                      </span>
+                    )}
                   </div>
                 )}
               </button>
@@ -287,6 +292,11 @@ export const BottomActionBar: React.FC<BottomActionBarProps> = ({
                 {singleTrafficText && (
                   <span className={`text-[9px] sm:text-[11px] font-bold px-1.5 py-0.5 rounded-md border ${trafficStatusClass(routeData.traffic_status)}`}>
                     {singleTrafficText}
+                  </span>
+                )}
+                {(routeData.community_shortcuts_used?.length ?? 0) > 0 && (
+                  <span className="text-[9px] sm:text-[11px] font-bold px-1.5 py-0.5 rounded-md border text-teal-300 bg-teal-500/15 border-teal-400/35">
+                    Rider Shortcut
                   </span>
                 )}
               </div>

@@ -58,6 +58,12 @@ export interface MapContainerProps {
   isInPip?: boolean;
   /** segment-level Google live traffic intervals for highlighting slow/jammed stretches */
   trafficIntervals?: TrafficInterval[] | null;
+  /** true while actively recording a shorter route */
+  isRecording?: boolean;
+  /** live GPS trail recorded during "Know a shorter route? Record" */
+  recordedPath?: LatLngType[] | null;
+  /** verified rider shortcut stretches highlighted along Dynamic route */
+  communityShortcutCoords?: LatLngType[][] | null;
 }
 
 // The project's styled Map ID (Google Cloud Console > Map Management): a vector map whose style has no 3D buildings, so the camera can
@@ -70,9 +76,7 @@ const MAP_ID = process.env.NEXT_PUBLIC_GOOGLE_MAP_ID || 'ee3c7f039aa26cded2f28d0
 const DEFAULT_TILT = MAP_ID === 'DEMO_MAP_ID' ? 0 : 45;
 const NAV_TILT_DEG = Math.min(60, Math.max(0, Number(process.env.NEXT_PUBLIC_NAV_TILT ?? DEFAULT_TILT)));
 
-const GOOGLE_MAPS_API_KEY =
-  process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY ||
-  'AIzaSyDMeViVgIxe2EueO72GXA60D13o1ra-6yQ';
+const GOOGLE_MAPS_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_KEY || '';
 
 // ─────────────────────────────────────────────────────────────────
 // Zoom-adaptive stroke weights — mirrors Google Maps route rendering
@@ -303,6 +307,9 @@ function GoogleMapInner({
   routePoint = null,
   isInPip = false,
   trafficIntervals = null,
+  isRecording = false,
+  recordedPath = null,
+  communityShortcutCoords = null,
   droppedPin = null,
   onLongPress,
   onSelectOrigin,
@@ -330,12 +337,13 @@ function GoogleMapInner({
   // Latest values for event handlers and the loop (updated on every render, so they are never stale).
   const liveRef = useRef<{
     isNavigating: boolean;
+    isRecording: boolean;
     following: boolean;
     compassMode: 'heading_up' | 'north_up';
     gps: GPSPosition | null;
     riderHeading: number;
     marker: google.maps.marker.AdvancedMarkerElement | null;
-  }>({ isNavigating: false, following: true, compassMode: 'heading_up', gps: null, riderHeading: 0, marker: null });
+  }>({ isNavigating: false, isRecording: false, following: true, compassMode: 'heading_up', gps: null, riderHeading: 0, marker: null });
 
   // Keep local follow state synced when prop changes (e.g. from Recenter button)
   useEffect(() => {
@@ -373,6 +381,8 @@ function GoogleMapInner({
   const polylineRemainingCasingRef = useRef<google.maps.Polyline | null>(null);
   const polylineRemainingRef = useRef<google.maps.Polyline | null>(null);
   const polylineAlternateRef = useRef<google.maps.Polyline | null>(null);
+  const polylineRecordedCasingRef = useRef<google.maps.Polyline | null>(null);
+  const polylineRecordedRef = useRef<google.maps.Polyline | null>(null);
   const prevRouteKeyRef = useRef<string>('');
   const currentZoomRef = useRef<number>(13);
 
@@ -440,6 +450,12 @@ function GoogleMapInner({
       if (polylineAlternateRef.current) {
         polylineAlternateRef.current.setOptions({ strokeWeight: w.alternate });
       }
+      if (polylineRecordedCasingRef.current) {
+        polylineRecordedCasingRef.current.setOptions({ strokeWeight: w.casing });
+      }
+      if (polylineRecordedRef.current) {
+        polylineRecordedRef.current.setOptions({ strokeWeight: w.foreground });
+      }
     };
 
     const updateHeading = () => {
@@ -484,8 +500,8 @@ function GoogleMapInner({
         const mapHeadingNow = map.getHeading() ?? 0;
         if (arrowRef.current) arrowRef.current.style.transform = `rotate(${a.h - mapHeadingNow}deg)`;
 
-        if (L.isNavigating && L.following) {
-          const headingUp = L.compassMode === 'heading_up';
+        if ((L.isNavigating || L.isRecording) && L.following) {
+          const headingUp = L.isNavigating && L.compassMode === 'heading_up';
           const heading = headingUp ? a.h : 0;
           const tilt = headingUp ? NAV_TILT_DEG : 0;
           if (
@@ -684,6 +700,83 @@ function GoogleMapInner({
     };
   }, [map, isNavigating, trafficIntervals]);
 
+  // Highlight community-learned rider shortcuts along previewed Dynamic route (teal accent)
+  useEffect(() => {
+    if (!map || isNavigating || !communityShortcutCoords || communityShortcutCoords.length === 0) return;
+    const w = getStrokeWeights(Math.round(map.getZoom() ?? 15));
+    const lines: google.maps.Polyline[] = [];
+    for (const seg of communityShortcutCoords) {
+      if (!seg || seg.length < 2) continue;
+      lines.push(
+        new google.maps.Polyline({
+          path: seg.map(([lat, lng]) => ({ lat, lng })),
+          strokeColor: '#14B8A6',
+          strokeOpacity: 0.95,
+          strokeWeight: w.foreground + 1,
+          geodesic: true,
+          zIndex: 24,
+          clickable: false,
+          map,
+        })
+      );
+    }
+    return () => lines.forEach((l) => l.setMap(null));
+  }, [map, isNavigating, communityShortcutCoords]);
+
+  // Draw smooth growing two-layer Google-Maps-style route line from Source as the user moves during recording
+  useEffect(() => {
+    if (!map) return;
+    if (!recordedPath || recordedPath.length < 2) {
+      if (polylineRecordedCasingRef.current) polylineRecordedCasingRef.current.setMap(null);
+      if (polylineRecordedRef.current) polylineRecordedRef.current.setMap(null);
+      return;
+    }
+    const w = getStrokeWeights(currentZoomRef.current);
+    const pts = recordedPath.map(([lat, lng]) => ({ lat, lng }));
+    const casingColor = theme === 'dark' ? '#064e3b' : '#065f46';
+
+    if (!polylineRecordedCasingRef.current) {
+      polylineRecordedCasingRef.current = new google.maps.Polyline({
+        strokeColor: casingColor,
+        strokeOpacity: 0.9,
+        strokeWeight: w.casing,
+        geodesic: true,
+        zIndex: 26,
+        clickable: false,
+        map,
+      });
+    } else {
+      polylineRecordedCasingRef.current.setOptions({ strokeColor: casingColor, strokeWeight: w.casing });
+    }
+    polylineRecordedCasingRef.current.setPath(pts);
+    polylineRecordedCasingRef.current.setMap(map);
+
+    if (!polylineRecordedRef.current) {
+      polylineRecordedRef.current = new google.maps.Polyline({
+        strokeColor: '#10B981',
+        strokeOpacity: 1.0,
+        strokeWeight: w.foreground,
+        geodesic: true,
+        zIndex: 28,
+        clickable: false,
+        map,
+      });
+    } else {
+      polylineRecordedRef.current.setOptions({ strokeWeight: w.foreground });
+    }
+    polylineRecordedRef.current.setPath(pts);
+    polylineRecordedRef.current.setMap(map);
+  }, [map, recordedPath, theme]);
+
+  // Center camera on rider when recording begins
+  useEffect(() => {
+    if (!map || !isRecording) return;
+    setIsLocallyFollowing(true);
+    liveRef.current.following = true;
+    const pos = gpsPosition?.lat && gpsPosition?.lng ? { lat: gpsPosition.lat, lng: gpsPosition.lng } : null;
+    if (pos) map.moveCamera({ center: pos, zoom: 17, tilt: 0, heading: 0 });
+  }, [map, isRecording]);
+
   // The coming turn, drawn as a white arrow on the route, as Google Maps does.
   const turnLat = turnPoint?.lat;
   const turnLng = turnPoint?.lng;
@@ -712,6 +805,8 @@ function GoogleMapInner({
       if (polylineRemainingCasingRef.current) polylineRemainingCasingRef.current.setMap(null);
       if (polylineRemainingRef.current) polylineRemainingRef.current.setMap(null);
       if (polylineAlternateRef.current) polylineAlternateRef.current.setMap(null);
+      if (polylineRecordedCasingRef.current) polylineRecordedCasingRef.current.setMap(null);
+      if (polylineRecordedRef.current) polylineRecordedRef.current.setMap(null);
     };
   }, []);
 
@@ -957,6 +1052,8 @@ function GoogleMapInner({
   //   route shown: above the route panel (~168px)
   const buttonStackBottom = isNavigating
     ? 'calc(env(safe-area-inset-bottom, 0px) + 176px)'
+    : isRecording || (recordedPath && recordedPath.length > 0)
+    ? 'calc(env(safe-area-inset-bottom, 0px) + 210px)'
     : fullConnectedPath.length > 0
     ? 'calc(var(--route-panel-height, 173px) + 12px)' // just above the route panel, whatever its height
     : 'calc(env(safe-area-inset-bottom, 0px) + 28px)';
@@ -1004,6 +1101,7 @@ function GoogleMapInner({
   // Latest values for the animation loop and the event handlers (written during render, read later: never stale).
   liveRef.current = {
     isNavigating,
+    isRecording,
     following: isLocallyFollowing,
     compassMode,
     gps: gpsPosition ?? null,

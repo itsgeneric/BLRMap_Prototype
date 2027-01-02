@@ -67,3 +67,21 @@ async def _ensure_indexes() -> None:
         await db["incidents"].create_index("status")
     except Exception as e:
         print(f"⚠️ Failed to ensure incidents indexes: {e}")
+    # recorded_routes: geospatial origin/destination/matched line + time/session lookups
+    try:
+        await db["recorded_routes"].create_index([("origin.point", "2dsphere")])
+        await db["recorded_routes"].create_index([("destination.point", "2dsphere")])
+        await db["recorded_routes"].create_index([("matched.geometry", "2dsphere")])
+        await db["recorded_routes"].create_index("session_id")
+        await db["recorded_routes"].create_index([("status", 1), ("context.is_peak_hour", 1), ("created_at", -1)])
+    except Exception as e:
+        print(f"⚠️ Failed to ensure recorded_routes indexes: {e}")
+    # learned_shortcuts: entry/exit geospatial bridges + corridor verification lookup
+    try:
+        await db["learned_shortcuts"].create_index([("entry_point", "2dsphere")])
+        await db["learned_shortcuts"].create_index([("exit_point", "2dsphere")])
+        await db["learned_shortcuts"].create_index([("geometry", "2dsphere")])
+        await db["learned_shortcuts"].create_index("bridge_key")
+        await db["learned_shortcuts"].create_index([("verified", 1), ("active", 1), ("avg_saved_s", -1)])
+    except Exception as e:
+        print(f"⚠️ Failed to ensure learned_shortcuts indexes: {e}")

@@ -36,6 +36,11 @@ from routing.traffic_sim import (
     resolve_peak_active,
     resolve_sim_peak_mode,
 )
+from routing.trace_matcher import (
+    extract_shortcut_bridges,
+    filter_and_summarize_trace,
+    match_trace_to_graph,
+)
 from services.external_api import (
     search_places,
     fetch_traffic_data,
@@ -55,6 +60,9 @@ from database.models import (
     ReroutePayload,
     IncidentCreate,
     IncidentVerify,
+    RecordedRouteStartPayload,
+    RecordedRoutePointsPayload,
+    RecordedRouteCompletePayload,
 )
 import database.operations as db
 
@@ -360,6 +368,14 @@ async def _build_dynamic_response(
         peak_active_now and (bool(snap.duration_s) or bool(congested_nodes) or bool(congested_node_weights))
     )
 
+    # Load verified community shortcut bridges in this corridor for smart Dynamic routing
+    corridor_shortcuts = await db.get_corridor_shortcuts(from_lat, from_lng, to_lat, to_lng)
+    shortcut_edge_bonus: dict[tuple[int, int], float] = {}
+    for sc in corridor_shortcuts:
+        seq = sc.get("node_sequence") or []
+        for u, v in zip(seq, seq[1:]):
+            shortcut_edge_bonus[(int(u), int(v))] = 0.72
+
     penalties = build_two_wheeler_penalties()
     plan_args = dict(
         penalties=penalties,
@@ -368,10 +384,26 @@ async def _build_dynamic_response(
         landmarks=_landmark_state["lm"],
         congested_node_weights=congested_node_weights or None,
         peak_active=routing_peak_active,
+        shortcut_edge_bonus=shortcut_edge_bonus or None,
     )
     plan, road_check = await _checked_route(
         lambda: plan_smart(graph_manager.G, graph_manager, origins, destinations, **plan_args)
     )
+
+    ridden_pairs = {(int(u), int(v)) for u, v in zip(plan["nodes"], plan["nodes"][1:])}
+    community_shortcuts_used = []
+    for sc in corridor_shortcuts:
+        seq = sc.get("node_sequence") or []
+        sc_edges = {(int(u), int(v)) for u, v in zip(seq, seq[1:])}
+        if sc_edges and (sc_edges & ridden_pairs):
+            community_shortcuts_used.append({
+                "id": sc.get("id"),
+                "road_names": sc.get("road_names") or [],
+                "sample_count": int(sc.get("sample_count", 1)),
+                "avg_saved_s": float(sc.get("avg_saved_s", 0.0)),
+                "avg_saved_m": float(sc.get("avg_saved_m", 0.0)),
+                "coords": sc.get("coords") or [],
+            })
 
     coords = plan["coords"]
     dist_km = round(plan["distance_m"] / 1000, 2)
@@ -425,6 +457,7 @@ async def _build_dynamic_response(
         "direct_distance_km": round(plan["direct_distance_m"] / 1000, 2),
         "preference_level": plan["preference_level"],
         "through_traffic": plan["through_traffic"],
+        "community_shortcuts_used": community_shortcuts_used,
         "origin_snap": plan["origin_snap"],
         "destination_snap": plan["destination_snap"],
         "maneuvers": plan["maneuvers"],
@@ -724,6 +757,182 @@ async def get_incident_penalties():
     """Returns currently active routing penalties caused by incidents."""
     penalties = await db.get_active_incident_penalties()
     return {"status": "ok", "affected_nodes_count": len(penalties), "penalties": penalties}
+
+
+# ---------------------------------------------------------------------------
+# Crowdsourced Route Recording Endpoints ("Know a shorter route? Record")
+# ---------------------------------------------------------------------------
+
+@app.post("/recorded-routes/start")
+async def start_recorded_route(payload: RecordedRouteStartPayload):
+    """Creates a `recorded_routes` draft when a user begins recording a custom shorter route."""
+    record_id = await db.create_recorded_route(payload)
+    if not record_id:
+        return {"status": "error", "message": "Database not connected — recording unavailable"}
+    return {"status": "ok", "record_id": record_id}
+
+
+@app.post("/recorded-routes/{record_id}/points")
+async def append_recorded_route_points(record_id: str, payload: RecordedRoutePointsPayload):
+    """Appends buffered GPS telemetry points idempotently using batch_seq."""
+    return await db.append_recorded_points(record_id, payload.batch_seq, payload.points)
+
+
+@app.post("/recorded-routes/{record_id}/complete")
+async def complete_recorded_route(record_id: str, payload: RecordedRouteCompletePayload):
+    """
+    Finalizes a recorded ride: validates telemetry, computes moving/stopped timings,
+    map-matches onto OSMnx `graph_manager.G`, extracts reusable shortcut bridges,
+    and updates `recorded_routes` + `learned_shortcuts` in MongoDB.
+    """
+    doc = await db.get_recorded_route_doc(record_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Recording session not found")
+
+    if payload.final_points:
+        seq = payload.final_batch_seq if payload.final_batch_seq is not None else 999999
+        await db.append_recorded_points(record_id, seq, payload.final_points)
+        doc = await db.get_recorded_route_doc(record_id) or doc
+
+    all_points = list((doc.get("raw_trace") or {}).get("points") or [])
+    summary = filter_and_summarize_trace(
+        all_points,
+        client_total_secs=payload.actual_duration_secs,
+        client_moving_secs=payload.moving_duration_secs,
+        client_stopped_secs=payload.stopped_duration_secs,
+    )
+
+    timings = {
+        "total_duration_secs": summary["total_duration_secs"],
+        "moving_duration_secs": summary["moving_duration_secs"],
+        "stopped_duration_secs": summary["stopped_duration_secs"],
+        "recorded_distance_km": payload.recorded_distance_km or summary["recorded_distance_km"],
+        "avg_speed_kmh": summary["avg_speed_kmh"],
+        "moving_avg_speed_kmh": summary["moving_avg_speed_kmh"],
+        "max_speed_kmh": summary["max_speed_kmh"],
+    }
+
+    if not summary["valid"]:
+        await db.finalize_recorded_route(
+            record_id=record_id,
+            status="rejected",
+            timings=timings,
+            matched=None,
+            baseline_comparison=dict(doc.get("baseline_comparison") or {}),
+            tags=list(payload.tags),
+            surface_rating=payload.surface_rating,
+            note=payload.note,
+        )
+        return {
+            "status": "rejected",
+            "record_id": record_id,
+            "message": "Recorded ride was too short or lacked valid GPS fixes to save as a route.",
+            "timings": timings,
+        }
+
+    matched = match_trace_to_graph(graph_manager.G, _road_index_state.get("index"), summary["cleaned_points"])
+
+    baseline = dict(doc.get("baseline_comparison") or {})
+    rec_km = float(timings["recorded_distance_km"] or 0.0)
+    short_km = baseline.get("shortest_distance_km")
+    short_s = baseline.get("shortest_duration_s")
+    dyn_s = baseline.get("dynamic_duration_s")
+
+    # Compute baseline shortest path server-side when frontend kept map clear during recording setup
+    if (short_km is None or short_s is None) and doc.get("origin") and doc.get("destination"):
+        try:
+            o_doc, d_doc = doc["origin"], doc["destination"]
+            o_snaps = _snaps_for(float(o_doc["lat"]), float(o_doc["lng"]), "start")
+            d_snaps = _snaps_for(float(d_doc["lat"]), float(d_doc["lng"]), "destination")
+            base_plan = plan_route(graph_manager.G, graph_manager, "shortest", o_snaps, d_snaps)
+            short_km = round(base_plan["distance_m"] / 1000.0, 2)
+            short_s = round(float(base_plan["duration_s"]), 1)
+        except Exception:
+            pass
+
+    baseline_comparison = {
+        "app_shortest_distance_km": short_km,
+        "app_shortest_duration_s": short_s,
+        "app_dynamic_distance_km": baseline.get("dynamic_distance_km"),
+        "app_dynamic_duration_s": dyn_s,
+        "distance_saved_vs_shortest_m": round((float(short_km) - rec_km) * 1000.0, 1) if short_km else None,
+        "time_saved_vs_shortest_s": round(float(short_s) - timings["total_duration_secs"], 1) if short_s else None,
+        "beat_app_dynamic": (timings["total_duration_secs"] < float(dyn_s)) if dyn_s else None,
+    }
+
+    await db.finalize_recorded_route(
+        record_id=record_id,
+        status="completed",
+        timings=timings,
+        matched=matched,
+        baseline_comparison=baseline_comparison,
+        tags=list(payload.tags),
+        surface_rating=payload.surface_rating,
+        note=payload.note,
+    )
+
+    # Extract divergent shortcut bridges & upsert into `learned_shortcuts`
+    bridges = extract_shortcut_bridges(
+        graph_manager.G,
+        matched,
+        timings,
+        baseline_comparison,
+        tags=list(payload.tags),
+    )
+    shortcuts_saved = []
+    session_id = doc.get("session_id") or ""
+    is_peak = bool((doc.get("context") or {}).get("is_peak_hour"))
+    for bridge in bridges:
+        saved = await db.upsert_learned_shortcut(bridge, session_id=session_id, is_peak_hour=is_peak)
+        if saved:
+            shortcuts_saved.append({
+                "id": saved.get("id"),
+                "verified": bool(saved.get("verified")),
+                "road_names": saved.get("road_names") or [],
+                "sample_count": int(saved.get("sample_count", 1)),
+                "avg_saved_s": float(saved.get("avg_saved_s", 0.0)),
+                "avg_saved_m": float(saved.get("avg_saved_m", 0.0)),
+            })
+
+    return {
+        "status": "ok",
+        "record_id": record_id,
+        "timings": timings,
+        "matched_summary": {
+            "match_confidence": matched.get("match_confidence", 0.0),
+            "roads_matched": len(matched.get("edge_breakdown") or []),
+            "unmatched_gaps_count": len(matched.get("unmatched_gaps") or []),
+            "wrong_way_edges_count": int(matched.get("wrong_way_edges_count", 0)),
+        },
+        "baseline_comparison": baseline_comparison,
+        "shortcuts_saved": shortcuts_saved,
+    }
+
+
+@app.delete("/recorded-routes/{record_id}")
+async def delete_recorded_route(record_id: str):
+    """Discards a cancelled or aborted route recording."""
+    ok = await db.discard_recorded_route(record_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Recording session not found")
+    return {"status": "ok"}
+
+
+@app.get("/recorded-routes/nearby")
+async def get_nearby_recorded_routes(
+    session_id: str | None = None,
+    from_lat: float | None = None,
+    from_lng: float | None = None,
+    limit: int = 20,
+):
+    """Returns user's saved recordings and nearby verified rider shortcuts."""
+    data = await db.get_recorded_routes_summary(
+        session_id=session_id,
+        from_lat=from_lat,
+        from_lng=from_lng,
+        limit=limit,
+    )
+    return {"status": "ok", **data}
 
 
 if __name__ == "__main__":

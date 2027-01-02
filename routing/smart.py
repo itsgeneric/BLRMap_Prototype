@@ -61,7 +61,8 @@ def _uses(plan, congested_nodes):
 
 
 def plan_smart(G, graph_mgr, origins, destinations, penalties, congested_nodes=None, incident_nodes=None,
-               landmarks=None, blacklist=None, congested_node_weights=None, peak_active: bool = False):
+               landmarks=None, blacklist=None, congested_node_weights=None, peak_active: bool = False,
+               shortcut_edge_bonus=None):
     """
     Same inputs and result as snapping.plan_route(mode='dynamic'), plus:
         preference_level     1.0 = full inner-road preference ... 0.0 = the most direct route
@@ -69,14 +70,9 @@ def plan_smart(G, graph_mgr, origins, destinations, penalties, congested_nodes=N
         through_traffic      True when the chosen route passes through reported congestion
     """
     effective_penalties = apply_peak_penalties(penalties) if peak_active else penalties
-    common = dict(
-        incident_nodes=incident_nodes,
-        blacklist=blacklist,
-        landmarks=None if peak_active else landmarks,
-        congested_node_weights=congested_node_weights,
-    )
+    active_landmarks = None if (peak_active or shortcut_edge_bonus) else landmarks
 
-    def plan(level, jams, use_weights=True):
+    def plan(level, jams, use_weights=True, use_shortcuts=True):
         return plan_route(
             G,
             graph_mgr,
@@ -87,14 +83,15 @@ def plan_smart(G, graph_mgr, origins, destinations, penalties, congested_nodes=N
             congested_nodes=jams,
             incident_nodes=incident_nodes,
             blacklist=blacklist,
-            landmarks=common["landmarks"],
+            landmarks=active_landmarks,
             congested_node_weights=congested_node_weights if use_weights else None,
+            shortcut_edge_bonus=shortcut_edge_bonus if use_shortcuts else None,
         )
 
-    direct = plan(0.0, None, use_weights=False)
+    direct = plan(0.0, None, use_weights=False, use_shortcuts=False)
     budget = detour_budget_m(direct["distance_m"], peak_active=peak_active)
 
-    has_congestion = bool(congested_nodes) or bool(congested_node_weights)
+    has_congestion = bool(congested_nodes) or bool(congested_node_weights) or bool(shortcut_edge_bonus)
     chosen, level_used = direct, 0.0
     for level in PREFERENCE_LEVELS:
         candidate = direct if level == 0.0 and not has_congestion else plan(level, congested_nodes, use_weights=True)

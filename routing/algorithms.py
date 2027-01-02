@@ -88,6 +88,9 @@ def build_two_wheeler_penalties(main_road_penalty=1.0, inner_road_multiplier=1.0
     penalties['_roundabout_multiplier'] = roundabout_multiplier
     return penalties
 
+# Minimum multiplicative floor for verified community shortcut bonuses (preserves A* admissibility)
+SHORTCUT_BONUS_FLOOR = 0.65
+
 def _resolve_blacklist(blacklist=None):
     """Returns the given blacklist, or the process-wide edge_blacklist singleton when None."""
     if blacklist is not None:
@@ -95,7 +98,7 @@ def _resolve_blacklist(blacklist=None):
     from routing.edge_blacklist import edge_blacklist
     return edge_blacklist
 
-def two_wheeler_edge_cost(edge_data, graph_mgr, penalties=None, u=None, v=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None):
+def two_wheeler_edge_cost(edge_data, graph_mgr, penalties=None, u=None, v=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None, shortcut_edge_bonus=None):
     """
     cost = length * M + T, in metre-equivalents.
       M = road_class * congestion * incident * roundabout * surface * blacklist   (every factor applies to every edge)
@@ -142,6 +145,12 @@ def two_wheeler_edge_cost(edge_data, graph_mgr, penalties=None, u=None, v=None, 
 
     if u is not None and v is not None:
         penalty *= _resolve_blacklist(blacklist).get_edge_penalty(u, v)
+
+    # Verified community shortcut preference (strictly directed (u, v) edges, bounded by SHORTCUT_BONUS_FLOOR)
+    if shortcut_edge_bonus and u is not None and v is not None:
+        bonus = shortcut_edge_bonus.get((u, v))
+        if bonus is not None:
+            penalty *= max(SHORTCUT_BONUS_FLOOR, min(1.0, float(bonus)))
 
     cost = length * penalty
 
@@ -248,7 +257,7 @@ def _require_positive(name, value):
         raise ValueError(f"Cost multiplier '{name}' must be > 0 for A* to be valid, got {value!r}")
     return float(value)
 
-def min_cost_multiplier(penalties=None, graph_mgr=None, blacklist=None):
+def min_cost_multiplier(penalties=None, graph_mgr=None, blacklist=None, shortcut_edge_bonus=None):
     """
     Lower bound m on the multiplicative part M of two_wheeler_edge_cost for ANY edge, derived from the
     tables the cost function actually reads (no safety margin):
@@ -260,6 +269,7 @@ def min_cost_multiplier(penalties=None, graph_mgr=None, blacklist=None):
       roundabout   min(1.0, _roundabout_multiplier)   (applies only to junction=roundabout edges)
       surface      min(1.0, smallest value in graph_mgr.surface_penalties)
       blacklist    min(1.0, smallest value stored in the blacklist)
+      shortcut     min(1.0, verified shortcut bonus bounded by SHORTCUT_BONUS_FLOOR)
 
     m is the product of those lower bounds. The additive anti-rat-running term is >= 0 so it cannot lower it.
     Raises ValueError if any multiplier is <= 0. graph_mgr must expose `surface_penalties` (GraphManager does).
@@ -282,7 +292,14 @@ def min_cost_multiplier(penalties=None, graph_mgr=None, blacklist=None):
 
     blacklist_floor = min(1.0, _require_positive('blacklist penalty', _resolve_blacklist(blacklist).min_penalty()))
 
-    return class_floor * roundabout_floor * surface_floor * blacklist_floor
+    shortcut_floor = 1.0
+    if shortcut_edge_bonus:
+        shortcut_vals = [max(SHORTCUT_BONUS_FLOOR, min(1.0, _require_positive('shortcut bonus', v)))
+                         for v in shortcut_edge_bonus.values()]
+        if shortcut_vals:
+            shortcut_floor = min(1.0, min(shortcut_vals))
+
+    return class_floor * roundabout_floor * surface_floor * blacklist_floor * shortcut_floor
 
 def build_heuristic(graph, goal_node, multiplier):
     """
@@ -307,13 +324,13 @@ def length_cost_fn(blacklist=None):
         return min(float(d.get('length', 1.0)) for d in edge_data.values()) * bl_penalty
     return cost
 
-def two_wheeler_cost_fn(graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None):
+def two_wheeler_cost_fn(graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None, shortcut_edge_bonus=None):
     """Weight function for /dynamic-route: two_wheeler_edge_cost (cheapest of any parallel edges)."""
     bl = _resolve_blacklist(blacklist)
     def cost(u, v, edge_data):
         if 'length' in edge_data:
-            return two_wheeler_edge_cost(edge_data, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl, congested_node_weights)
-        return min(two_wheeler_edge_cost(d, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl, congested_node_weights) for d in edge_data.values())
+            return two_wheeler_edge_cost(edge_data, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl, congested_node_weights, shortcut_edge_bonus)
+        return min(two_wheeler_edge_cost(d, graph_mgr, penalties, u, v, congested_nodes, incident_nodes, bl, congested_node_weights, shortcut_edge_bonus) for d in edge_data.values())
     return cost
 
 def length_cost_floor(blacklist=None):
@@ -329,10 +346,10 @@ def astar_on_graph(graph, start_node, end_node, blacklist=None):
     heuristic = build_heuristic(graph, end_node, length_cost_floor(bl))
     return nx.astar_path(graph, start_node, end_node, heuristic=heuristic, weight=length_cost_fn(bl))
 
-def two_wheeler_astar(graph, start_node, end_node, graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None):
+def two_wheeler_astar(graph, start_node, end_node, graph_mgr, penalties=None, congested_nodes=None, incident_nodes=None, blacklist=None, congested_node_weights=None, shortcut_edge_bonus=None):
     bl = _resolve_blacklist(blacklist)
-    heuristic = build_heuristic(graph, end_node, min_cost_multiplier(penalties, graph_mgr, bl))
-    cost = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl, congested_node_weights)
+    heuristic = build_heuristic(graph, end_node, min_cost_multiplier(penalties, graph_mgr, bl, shortcut_edge_bonus))
+    cost = two_wheeler_cost_fn(graph_mgr, penalties, congested_nodes, incident_nodes, bl, congested_node_weights, shortcut_edge_bonus)
     return nx.astar_path(graph, start_node, end_node, heuristic=heuristic, weight=cost)
 
 def astar_multi(graph, sources, targets, weight, multiplier):

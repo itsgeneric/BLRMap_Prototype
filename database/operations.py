@@ -67,6 +67,8 @@ from database.models import (
     ReroutePayload,
     IncidentCreate,
     IncidentVerify,
+    RecordedPointIn,
+    RecordedRouteStartPayload,
 )
 
 # ---------------------------------------------------------------------------
@@ -501,4 +503,379 @@ async def get_active_incident_penalties() -> Dict[int, float]:
             penalties[node] = max(penalties.get(node, 1.0), penalty_mult)
 
     return penalties
+
+
+# ---------------------------------------------------------------------------
+# recorded_routes & learned_shortcuts — Crowdsourced shorter route storage
+# ---------------------------------------------------------------------------
+
+def _ist_context(dt: datetime) -> dict:
+    """Computes Bengaluru IST hour/weekday/peak context for a timestamp."""
+    ist_dt = dt.astimezone(timezone(timedelta(hours=5, minutes=30)))
+    weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    hour = ist_dt.hour
+    return {
+        "time_of_day_hour": hour,
+        "day_of_week": weekdays[ist_dt.weekday()],
+        "is_peak_hour": (8 <= hour < 11) or (17 <= hour < 21),
+    }
+
+
+async def create_recorded_route(data: RecordedRouteStartPayload) -> Optional[str]:
+    """Creates a new `recorded_routes` document when the user taps Start Recording."""
+    if not is_connected():
+        return None
+
+    now = _now()
+    ctx = _ist_context(now)
+    ctx["sim_peak_mode"] = data.sim_peak_mode
+    ctx["tags"] = []
+    ctx["surface_rating"] = None
+    ctx["note"] = None
+
+    baseline = data.baseline.model_dump() if data.baseline else {}
+    doc = {
+        "session_id": data.session_id,
+        "status": "recording",
+        "vehicle_type": "two_wheeler",
+        "origin": {
+            "name": data.origin.name,
+            "address": data.origin.address,
+            "lat": data.origin.lat,
+            "lng": data.origin.lng,
+            "point": {"type": "Point", "coordinates": [data.origin.lng, data.origin.lat]},
+        },
+        "destination": {
+            "name": data.destination.name,
+            "address": data.destination.address,
+            "lat": data.destination.lat,
+            "lng": data.destination.lng,
+            "point": {"type": "Point", "coordinates": [data.destination.lng, data.destination.lat]},
+        },
+        "raw_trace": {
+            "points": [],
+            "point_count": 0,
+            "batch_seqs": [],
+        },
+        "timings": {
+            "started_at": now,
+            "completed_at": None,
+            "total_duration_secs": None,
+            "moving_duration_secs": None,
+            "stopped_duration_secs": None,
+            "recorded_distance_km": None,
+            "avg_speed_kmh": None,
+            "moving_avg_speed_kmh": None,
+            "max_speed_kmh": None,
+        },
+        "context": ctx,
+        "baseline_comparison": baseline,
+        "matched": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    col = get_col("recorded_routes")
+    result = await col.insert_one(doc)
+    return str(result.inserted_id)
+
+
+async def append_recorded_points(
+    record_id: str,
+    batch_seq: int,
+    points: List[RecordedPointIn],
+) -> Dict[str, Any]:
+    """Appends a GPS telemetry batch idempotently using `batch_seq` deduplication."""
+    if not is_connected():
+        return {"status": "error", "message": "Database not connected"}
+    try:
+        oid = ObjectId(record_id)
+    except Exception:
+        return {"status": "error", "message": "Invalid record ID"}
+
+    col = get_col("recorded_routes")
+    existing = await col.find_one({"_id": oid}, {"raw_trace.batch_seqs": 1, "raw_trace.point_count": 1})
+    if not existing:
+        return {"status": "error", "message": "Recording session not found"}
+
+    seen_seqs = existing.get("raw_trace", {}).get("batch_seqs", [])
+    if batch_seq in seen_seqs:
+        return {"status": "ok", "deduplicated": True, "point_count": existing.get("raw_trace", {}).get("point_count", 0)}
+
+    serialized = [p.model_dump() for p in points]
+    now = _now()
+    if serialized:
+        await col.update_one(
+            {"_id": oid},
+            {
+                "$push": {"raw_trace.points": {"$each": serialized}, "raw_trace.batch_seqs": batch_seq},
+                "$inc": {"raw_trace.point_count": len(serialized)},
+                "$set": {"updated_at": now},
+            },
+        )
+    else:
+        await col.update_one(
+            {"_id": oid},
+            {"$addToSet": {"raw_trace.batch_seqs": batch_seq}, "$set": {"updated_at": now}},
+        )
+    return {
+        "status": "ok",
+        "deduplicated": False,
+        "point_count": existing.get("raw_trace", {}).get("point_count", 0) + len(serialized),
+    }
+
+
+async def get_recorded_route_doc(record_id: str) -> Optional[Dict[str, Any]]:
+    if not is_connected():
+        return None
+    try:
+        oid = ObjectId(record_id)
+    except Exception:
+        return None
+    return await get_col("recorded_routes").find_one({"_id": oid})
+
+
+async def finalize_recorded_route(
+    record_id: str,
+    status: str,
+    timings: Dict[str, Any],
+    matched: Optional[Dict[str, Any]],
+    baseline_comparison: Dict[str, Any],
+    tags: List[str],
+    surface_rating: Optional[str],
+    note: Optional[str],
+) -> bool:
+    if not is_connected():
+        return False
+    try:
+        oid = ObjectId(record_id)
+    except Exception:
+        return False
+
+    now = _now()
+    col = get_col("recorded_routes")
+    result = await col.update_one(
+        {"_id": oid},
+        {
+            "$set": {
+                "status": status,
+                "timings.completed_at": now,
+                **{f"timings.{k}": v for k, v in timings.items()},
+                "matched": matched,
+                "baseline_comparison": baseline_comparison,
+                "context.tags": tags,
+                "context.surface_rating": surface_rating,
+                "context.note": note,
+                "updated_at": now,
+            }
+        },
+    )
+    return result.matched_count > 0
+
+
+async def discard_recorded_route(record_id: str) -> bool:
+    if not is_connected():
+        return False
+    try:
+        oid = ObjectId(record_id)
+    except Exception:
+        return False
+    result = await get_col("recorded_routes").update_one(
+        {"_id": oid},
+        {"$set": {"status": "discarded", "updated_at": _now()}},
+    )
+    return result.matched_count > 0
+
+
+async def upsert_learned_shortcut(
+    bridge: Dict[str, Any],
+    session_id: str,
+    is_peak_hour: bool,
+) -> Optional[Dict[str, Any]]:
+    """
+    Upserts a reusable shortcut bridge `(entry -> exit)` into `learned_shortcuts`.
+    Verifies immediately for clean legal in-graph bridges saving meaningful time/distance,
+    and promotes unmapped GPS gaps once verified by >= 2 distinct sessions.
+    """
+    if not is_connected():
+        return None
+
+    col = get_col("learned_shortcuts")
+    now = _now()
+    bridge_key = bridge["bridge_key"]
+    existing = await col.find_one({"bridge_key": bridge_key})
+
+    coords = bridge["coords"]  # [[lat, lng], ...]
+    geojson_coords = [[float(lng), float(lat)] for lat, lng in coords]
+    entry_lat, entry_lng = float(coords[0][0]), float(coords[0][1])
+    exit_lat, exit_lng = float(coords[-1][0]), float(coords[-1][1])
+    dur_s = float(bridge.get("duration_s") or 0.0)
+    saved_s = float(bridge.get("saved_s") or 0.0)
+    saved_m = float(bridge.get("saved_m") or 0.0)
+
+    if not existing:
+        sessions = [session_id] if session_id else []
+        in_graph_ok = (
+            not bridge.get("has_unmapped_gap")
+            and bridge.get("wrong_way_edges_count", 0) == 0
+            and float(bridge.get("match_confidence", 0.0)) >= 0.65
+            and (saved_s >= 15.0 or saved_m >= 80.0)
+        )
+        verified = in_graph_ok or (len(sessions) >= 2 and bridge.get("wrong_way_edges_count", 0) == 0)
+        doc = {
+            "bridge_key": bridge_key,
+            "entry_node_id": bridge.get("entry_node_id"),
+            "exit_node_id": bridge.get("exit_node_id"),
+            "entry_point": {"type": "Point", "coordinates": [entry_lng, entry_lat]},
+            "exit_point": {"type": "Point", "coordinates": [exit_lng, exit_lat]},
+            "geometry": {"type": "LineString", "coordinates": geojson_coords},
+            "coords": coords,
+            "node_sequence": bridge.get("node_sequence", []),
+            "road_names": bridge.get("road_names", []),
+            "custom_gap_coords": bridge.get("custom_gap_coords", []),
+            "has_unmapped_gap": bool(bridge.get("has_unmapped_gap")),
+            "wrong_way_edges_count": int(bridge.get("wrong_way_edges_count", 0)),
+            "distance_km": round(float(bridge.get("distance_m", 0.0)) / 1000.0, 3),
+            "sample_count": 1,
+            "contributor_sessions": sessions,
+            "durations_s": [dur_s] if dur_s > 0 else [],
+            "peak_durations_s": [dur_s] if (is_peak_hour and dur_s > 0) else [],
+            "median_duration_s": round(dur_s, 1) if dur_s > 0 else None,
+            "median_peak_duration_s": round(dur_s, 1) if (is_peak_hour and dur_s > 0) else None,
+            "avg_saved_s": round(saved_s, 1),
+            "avg_saved_m": round(saved_m, 1),
+            "tags": list(bridge.get("tags") or []),
+            "match_confidence": float(bridge.get("match_confidence", 0.0)),
+            "verified": verified,
+            "active": True,
+            "created_at": now,
+            "updated_at": now,
+        }
+        res = await col.insert_one(doc)
+        doc["id"] = str(res.inserted_id)
+        doc.pop("_id", None)
+        return doc
+
+    sessions = list(existing.get("contributor_sessions") or [])
+    if session_id and session_id not in sessions:
+        sessions.append(session_id)
+    sample_count = int(existing.get("sample_count", 1)) + 1
+    durations = (list(existing.get("durations_s") or []) + ([dur_s] if dur_s > 0 else []))[-25:]
+    peak_durations = (list(existing.get("peak_durations_s") or []) + ([dur_s] if (is_peak_hour and dur_s > 0) else []))[-25:]
+
+    def _median(vals):
+        if not vals:
+            return None
+        s = sorted(vals)
+        return round(float(s[len(s) // 2]), 1)
+
+    avg_saved_s = round(((float(existing.get("avg_saved_s", 0.0)) * (sample_count - 1)) + saved_s) / sample_count, 1)
+    avg_saved_m = round(((float(existing.get("avg_saved_m", 0.0)) * (sample_count - 1)) + saved_m) / sample_count, 1)
+    merged_tags = sorted(set(existing.get("tags") or []) | set(bridge.get("tags") or []))
+
+    in_graph_ok = (
+        not existing.get("has_unmapped_gap")
+        and int(existing.get("wrong_way_edges_count", 0)) == 0
+        and float(existing.get("match_confidence", 0.0)) >= 0.65
+        and (avg_saved_s >= 15.0 or avg_saved_m >= 80.0)
+    )
+    verified = bool(existing.get("verified")) or in_graph_ok or (
+        len(sessions) >= 2 and int(existing.get("wrong_way_edges_count", 0)) == 0
+    )
+
+    update_fields = {
+        "sample_count": sample_count,
+        "contributor_sessions": sessions,
+        "durations_s": durations,
+        "peak_durations_s": peak_durations,
+        "median_duration_s": _median(durations),
+        "median_peak_duration_s": _median(peak_durations),
+        "avg_saved_s": avg_saved_s,
+        "avg_saved_m": avg_saved_m,
+        "tags": merged_tags,
+        "verified": verified,
+        "updated_at": now,
+    }
+    await col.update_one({"_id": existing["_id"]}, {"$set": update_fields})
+    existing.update(update_fields)
+    existing["id"] = str(existing.pop("_id"))
+    return existing
+
+
+async def get_corridor_shortcuts(
+    from_lat: float,
+    from_lng: float,
+    to_lat: float,
+    to_lng: float,
+    pad_deg: float = 0.012,
+    limit: int = 25,
+) -> List[Dict[str, Any]]:
+    """
+    Returns verified active community shortcuts whose entry AND exit lie within the
+    padded bounding box of a rider's trip `(from -> to)`.
+    """
+    if not is_connected():
+        return []
+
+    min_lat = min(from_lat, to_lat) - pad_deg
+    max_lat = max(from_lat, to_lat) + pad_deg
+    min_lng = min(from_lng, to_lng) - pad_deg
+    max_lng = max(from_lng, to_lng) + pad_deg
+
+    query = {
+        "verified": True,
+        "active": True,
+        "entry_point": {"$geoWithin": {"$box": [[min_lng, min_lat], [max_lng, max_lat]]}},
+        "exit_point": {"$geoWithin": {"$box": [[min_lng, min_lat], [max_lng, max_lat]]}},
+    }
+    out = []
+    async for doc in get_col("learned_shortcuts").find(query).sort("avg_saved_s", -1).limit(limit):
+        doc["id"] = str(doc.pop("_id"))
+        out.append(doc)
+    return out
+
+
+async def get_recorded_routes_summary(
+    session_id: Optional[str] = None,
+    from_lat: Optional[float] = None,
+    from_lng: Optional[float] = None,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """Lists recent completed recordings (for the user's My Recordings count / nearby feed)."""
+    if not is_connected():
+        return {"recordings": [], "shortcuts": []}
+
+    rec_query: Dict[str, Any] = {"status": "completed"}
+    if session_id:
+        rec_query["session_id"] = session_id
+
+    recordings = []
+    projection = {
+        "origin.name": 1, "origin.lat": 1, "origin.lng": 1,
+        "destination.name": 1, "destination.lat": 1, "destination.lng": 1,
+        "timings": 1, "context": 1, "baseline_comparison": 1,
+        "matched.geometry": 1, "matched.match_confidence": 1, "created_at": 1,
+    }
+    async for doc in get_col("recorded_routes").find(rec_query, projection).sort("created_at", -1).limit(limit):
+        doc["id"] = str(doc.pop("_id"))
+        recordings.append(doc)
+
+    shortcuts = []
+    sc_query: Dict[str, Any] = {"verified": True, "active": True}
+    if from_lat is not None and from_lng is not None:
+        sc_query["entry_point"] = {
+            "$nearSphere": {
+                "$geometry": {"type": "Point", "coordinates": [from_lng, from_lat]},
+                "$maxDistance": 5000,
+            }
+        }
+    sc_proj = {
+        "bridge_key": 1, "entry_node_id": 1, "exit_node_id": 1, "coords": 1,
+        "road_names": 1, "sample_count": 1, "avg_saved_s": 1, "avg_saved_m": 1,
+        "median_duration_s": 1, "distance_km": 1, "tags": 1,
+    }
+    async for doc in get_col("learned_shortcuts").find(sc_query, sc_proj).limit(limit):
+        doc["id"] = str(doc.pop("_id"))
+        shortcuts.append(doc)
+
+    return {"recordings": recordings, "shortcuts": shortcuts}
 
